@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.1] - 2026-12-04
+
+- **Status window.** Left-clicking the tray icon, choosing Status... in its menu, or opening AudioSwitch again (Start menu or the exe) shows a window with the mode, the other machine, the stream and link status, the hotkeys and the pairing code. Its buttons send, pull, copy the code or enter a new one. Opening AudioSwitch while it runs used to do nothing visible.
+- **Tray icon pinned.** The installer pins the icon so Windows 11 doesn't hide it under "^". There's also a Start menu shortcut.
+- **Enter pairing code...** in the tray menu (and the status window) switches the code without reinstalling. The sender picks it up within 5 s.
+- **Installer pairing page.** Choose "keep this machine's current code", "this is the first machine: use this new code" (with a Copy button), or "the other machine already has AudioSwitch: enter its code". The new code is generated securely when the page opens.
+- **No firewall page.** The installer adds the local-subnet rules with a single UAC prompt, and only when they're missing or wrong. `/NoFirewall` skips it.
+- Left-click on the tray icon now opens the status window instead of sending. The hotkey, the menu and the window's button still send.
+
 ## [1.2.0] - 2026-12-04
 
 - **No more IP addresses.** The two machines find each other on the LAN. Every 3 s each one broadcasts a UDP packet (port 8092) signed with the pairing code, and the peer's address is taken from the packet. IP changes, a different dock or Wi-Fi, and new DHCP leases are followed within seconds, and no DHCP reservation is needed. Other pairs on the same LAN are ignored, and stale or replayed packets are rejected.

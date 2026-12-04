@@ -27,8 +27,8 @@ With one keyboard on a KVM, the key goes to whichever machine the KVM has select
   - **Receiving:** every other app on the machine's default output is muted, polled every second so apps that start later are caught too, and only the other machine's stream plays. Exactly those sessions are restored when it stops receiving. What was muted is recorded in `rx-muted.txt`, so a crash or restart restores it on the next start. Sessions you had already muted yourself are never touched.
 - Only one machine sends at a time. If the other one starts sending, this one goes back to playing locally. Two senders would loop each other's audio back and forth.
 - Sending only starts if the other AudioSwitch answers and is connected to this machine's sender. Otherwise you get a balloon and the audio stays put. If the other machine disappears while you're sending, this machine goes back to local after about 15 seconds.
-- Tray icon: blue **LO** (playing locally), orange **TX** (sending), green **RX** (playing the other machine's audio). Left-click = F13. Right-click has the same actions, **Preferences** and **Exit**.
-- **Preferences > Encrypt audio** (on by default; set it the same on both machines) and **Preferences > Show pairing code...**, which shows the code and copies it to the clipboard.
+- Tray icon: blue **LO** (playing locally), orange **TX** (sending), green **RX** (playing the other machine's audio). Left-click opens the status window. Right-click has Status..., the send and pull actions, **Preferences** and **Exit**.
+- **Preferences > Encrypt audio** (on by default; set it the same on both machines) and **Preferences > Show pairing code...** (shows it and copies it) and **Enter pairing code...** (switches to another code without reinstalling).
 - **Preferences > Show notifications** turns Windows notifications for switches and errors on or off. It's off by default and saved per machine in `prefs.txt`. **Preferences > Set hotkey...** binds any key (Shift plus that key becomes pull). Its own prompts always show.
 - Exit, or a crash followed by restart, unmutes anything AudioSwitch muted.
 
@@ -37,15 +37,15 @@ With one keyboard on a KVM, the key goes to whichever machine the KVM has select
 1. Download `AudioSwitch-Setup-x.y.z.exe` from the [latest release](https://github.com/wyattgardner/audioswitch/releases/latest). If you like, compare its hash with the SHA-256 that GitHub shows next to the download:
 
    ```powershell
-   (Get-FileHash .\AudioSwitch-Setup-1.2.0.exe -Algorithm SHA256).Hash
+   (Get-FileHash .\AudioSwitch-Setup-1.2.1.exe -Algorithm SHA256).Hash
    ```
 
 2. Run it on **both** machines. It installs per-user, with no admin rights needed. It asks for:
-   - **Pairing code.** Leave it blank on the first machine, and the installer generates one and shows it at the end. On the second machine, enter that code. Both machines must have the same code. It's how they recognize each other on the network, and it encrypts the audio and signs every switching command. You can show it again any time from the tray icon: Preferences > Show pairing code. On an upgrade, leave it blank to keep the current code.
+   - **Pairing code.** On the first machine, choose "use this new code" and press **Copy**. On the second, choose "enter its code" and paste it. On an upgrade, "keep this machine's current code" is preselected. Both machines must have the same code. It's how they recognize each other on the network, and it encrypts the audio and signs every switching command. You can show it again any time from the tray icon: Preferences > Show pairing code.
    - **This machine's hotkey.** Default F13. Shift plus the key becomes pull. Use something like `Ctrl+Alt+F9` if the keyboard has no F13.
-   - **Windows Firewall:** whether to allow AudioSwitch's ports (TCP 8080 and 8091, UDP 8092) from the local network. This step asks for admin once. Untick it if the firewall is managed elsewhere.
+   - Then it adds Windows Firewall rules for AudioSwitch's ports (TCP 8080 and 8091, UDP 8092) from the local network. That's one UAC prompt, and only when the rules are missing or wrong. If your firewall is managed elsewhere, decline it, or install silently with `/NoFirewall`.
 
-That's it. Both programs start right away and at every sign-in, and the tray icon shows blue **LO**. The exe isn't signed yet, so Windows SmartScreen may warn on first run ("More info", then "Run anyway").
+That's it. Both programs start right away and at every sign-in. The tray icon (blue **LO**) is pinned to the taskbar, and AudioSwitch appears in the Start menu. Opening it from there shows its status window. The exe isn't signed yet, so Windows SmartScreen may warn on first run ("More info", then "Run anyway").
 
 What the installer does:
 
@@ -61,7 +61,7 @@ What the installer does:
 **Silent install**, for scripts or other admins:
 
 ```powershell
-.\AudioSwitch-Setup-1.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES [/PairingCode=XXXX-XXXX-...] [/Hotkey=F13] [/NoFirewall]
+.\AudioSwitch-Setup-1.2.1.exe /VERYSILENT /SUPPRESSMSGBOXES [/PairingCode=XXXX-XXXX-...] [/Hotkey=F13] [/NoFirewall]
 ```
 
 Leave out `/PairingCode` on the first machine. On an upgrade, everything can be left out, and the previous settings are kept. `/PeerHost=<ip or name>` adds an optional fixed fallback address. Nobody needs it on a normal LAN.

@@ -158,7 +158,25 @@ if ($render.Count -eq 0) { Say 'WARNING: no active playback device. The sender h
 # ---- firewall: AudioSwitch's ports, from the local subnet ----
 # The peer's address can change, so the rules allow the local subnet. Audio is encrypted and every control
 # message and discovery beacon is signed with the pairing code.
-if ($Firewall) {
+function Test-FirewallRules {
+    $want = @{
+        'AudioSwitch sender'    = @('TCP', "$Port")
+        'AudioSwitch control'   = @('TCP', "$ControlPort")
+        'AudioSwitch discovery' = @('UDP', "$DiscoveryPort")
+    }
+    foreach ($name in $want.Keys) {
+        $r = @(Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)
+        if ($r.Count -ne 1 -or "$($r[0].Enabled)" -ne 'True' -or "$($r[0].Action)" -ne 'Allow') { return $false }
+        $pf = $r[0] | Get-NetFirewallPortFilter
+        $af = $r[0] | Get-NetFirewallAddressFilter
+        if ("$($pf.Protocol)" -ne $want[$name][0] -or "$($pf.LocalPort)" -ne $want[$name][1] -or ($af.RemoteAddress -join ',') -ne 'LocalSubnet') { return $false }
+    }
+    return $true
+}
+if ($Firewall -and (Test-FirewallRules)) {
+    Say 'Firewall: rules already in place'
+}
+elseif ($Firewall) {
     $cmd = "Remove-NetFirewallRule -DisplayName 'AudioSwitch sender','AudioSwitch control','AudioSwitch discovery' -ErrorAction SilentlyContinue; " +
            "New-NetFirewallRule -DisplayName 'AudioSwitch sender' -Direction Inbound -Protocol TCP -LocalPort $Port -RemoteAddress LocalSubnet -Action Allow | Out-Null; " +
            "New-NetFirewallRule -DisplayName 'AudioSwitch control' -Direction Inbound -Protocol TCP -LocalPort $ControlPort -RemoteAddress LocalSubnet -Action Allow | Out-Null; " +
@@ -169,4 +187,16 @@ if ($Firewall) {
 Stop-AudioSwitch
 Register-LogonTask $senderTask $senderExe "-port $Port -keyfile `"$keyFile`" -prefsfile `"$prefsFile`""
 Register-LogonTask $switchTask $switchExe $null
+
+# Windows 11 hides new tray icons under "^". Pin AudioSwitch's once Windows has registered it.
+for ($i = 0; $i -lt 20; $i++) {
+    $entry = Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction SilentlyContinue |
+        Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).ExecutablePath -ieq $switchExe } | Select-Object -First 1
+    if ($entry) {
+        Set-ItemProperty $entry.PSPath -Name IsPromoted -Value 1 -Type DWord
+        Say 'Tray icon pinned to the taskbar'
+        break
+    }
+    Start-Sleep -Milliseconds 500
+}
 Say "Configured. AudioSwitch state: $InstallDir\state.txt"

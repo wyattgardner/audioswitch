@@ -26,21 +26,36 @@ namespace AudioSwitch
         {
             bool quit = Environment.GetCommandLineArgs().Skip(1).Contains("--quit");
             bool created;
-            // One instance per install folder.
-            string dirId;
-            using (var sha = SHA256.Create())
-                dirId = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(AppDomain.CurrentDomain.BaseDirectory.ToLowerInvariant())), 0, 6).Replace("-", "");
-            using (var m = new Mutex(true, "AudioSwitchTray-" + dirId, out created))
+            using (var m = new Mutex(true, "AudioSwitchTray-" + DirId, out created))
             {
                 // --quit asks the running instance to exit cleanly (restoring any mutes); used by the installer.
-                if (!created) { if (quit) AskRunningToQuit(); return; }
+                // A second launch (Start menu, double-clicking the exe) brings up the running copy's status window.
+                if (!created)
+                {
+                    if (quit) AskRunning("QUIT");
+                    else
+                    {
+                        try { EventWaitHandle.OpenExisting(ShowEventName).Set(); } catch { }
+                    }
+                    return;
+                }
                 if (quit) return;
                 Application.EnableVisualStyles();
                 Application.Run(new TrayContext());
             }
         }
 
-        static void AskRunningToQuit()
+        // One instance per install folder.
+        public static readonly string DirId = MakeDirId();
+        public static string ShowEventName { get { return "AudioSwitchShow-" + DirId; } }
+
+        static string MakeDirId()
+        {
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(AppDomain.CurrentDomain.BaseDirectory.ToLowerInvariant())), 0, 6).Replace("-", "");
+        }
+
+        static void AskRunning(string cmd)
         {
             int port = 8091;
             try
@@ -50,7 +65,7 @@ namespace AudioSwitch
                 if (root.ContainsKey("controlPort")) port = Convert.ToInt32(root["controlPort"]);
             }
             catch { }
-            PeerLink.Ask(SwitchCrypto.Load(AppDomain.CurrentDomain.BaseDirectory), "127.0.0.1", port, "QUIT");
+            PeerLink.Ask(SwitchCrypto.Load(AppDomain.CurrentDomain.BaseDirectory), "127.0.0.1", port, cmd);
         }
     }
 
@@ -820,6 +835,171 @@ namespace AudioSwitch
             else RestoreOthers(sending ? "we started sending" : "left receive mode");
         }
 
+        void StartDiscovery()
+        {
+            discovery = new Discovery(crypto, InstanceId(), discoveryPort, senderPort, controlPort, Log);
+            discovery.Changed += delegate
+            {
+                SavePeerCache(discovery.PeerAddress, discovery.PeerSenderPort, discovery.PeerControlPort);
+                receiver.Kick();
+            };
+            discovery.Start();
+        }
+
+        // Second launches signal this event; show the status window when they do.
+        void WatchShowRequests()
+        {
+            var ev = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowEventName);
+            var t = new Thread(delegate()
+            {
+                while (true)
+                {
+                    ev.WaitOne();
+                    invoker.BeginInvoke((MethodInvoker)delegate { ShowStatusWindow(); });
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        Form statusForm;
+
+        void ShowStatusWindow()
+        {
+            if (statusForm != null && !statusForm.IsDisposed)
+            {
+                statusForm.WindowState = FormWindowState.Normal;
+                statusForm.Activate();
+                return;
+            }
+            var f = new Form
+            {
+                Text = "AudioSwitch " + AppInfo.Version,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                StartPosition = FormStartPosition.CenterScreen,
+                ShowInTaskbar = true,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(12),
+                Font = new Font("Segoe UI", 9f),
+                Icon = sending ? sendIcon : (receiver != null && receiver.Feed ? recvIcon : localIcon),
+            };
+            var layout = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill };
+            Func<string, Label> row = delegate(string name)
+            {
+                layout.Controls.Add(new Label { Text = name, AutoSize = true, Font = new Font("Segoe UI", 9f, FontStyle.Bold), Margin = new Padding(0, 4, 12, 4) });
+                var v = new Label { AutoSize = true, MaximumSize = new Size(420, 0), Margin = new Padding(0, 4, 0, 4) };
+                layout.Controls.Add(v);
+                return v;
+            };
+            var mode = row("Mode");
+            var peer = row("Other machine");
+            var stream = row("Its audio");
+            var control = row("Switching link");
+            var hotkey = row("Hotkey");
+            var code = row("Pairing code");
+
+            var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 12, 0, 0) };
+            var send = new Button { AutoSize = true };
+            var pull = new Button { Text = "Pull its audio here", AutoSize = true };
+            var copy = new Button { Text = "Copy pairing code", AutoSize = true };
+            var enter = new Button { Text = "Enter pairing code...", AutoSize = true };
+            send.Click += delegate { ToggleSend(); };
+            pull.Click += delegate { Pull(); };
+            copy.Click += delegate { if (crypto != null) { try { Clipboard.SetText(SwitchCrypto.Grouped(crypto.Code)); copy.Text = "Copied"; } catch { } } };
+            enter.Click += delegate { EnterPairingCode(); };
+            buttons.Controls.AddRange(new Control[] { send, pull, copy, enter });
+            layout.Controls.Add(buttons);
+            layout.SetColumnSpan(buttons, 2);
+            f.Controls.Add(layout);
+
+            MethodInvoker refresh = delegate
+            {
+                string m = Mode;
+                mode.Text = m == "SENDING" ? "Sending this machine's audio to the other machine" :
+                            m == "RECEIVING" ? "Playing the other machine's audio here" : "Playing this machine's audio here";
+                peer.Text = (CurrentPeerHost ?? "not found yet") + " (" + PeerSource + ")";
+                stream.Text = ReceiverStatus;
+                control.Text = peerState;
+                hotkey.Text = hkName + " sends this machine's audio, " + NameOf(HotKeyWindow.PullMod(hkMod), hkVk) + " pulls the other's";
+                code.Text = crypto != null ? SwitchCrypto.Grouped(crypto.Code) : "MISSING: enter the other machine's code";
+                send.Text = sending ? "Play my audio here" : "Send my audio there";
+                copy.Enabled = crypto != null;
+                f.Icon = m == "SENDING" ? sendIcon : m == "RECEIVING" ? recvIcon : localIcon;
+            };
+            refresh();
+            var t = new Timer { Interval = 1000 };
+            t.Tick += delegate { refresh(); };
+            t.Start();
+            f.FormClosed += delegate { t.Stop(); t.Dispose(); statusForm = null; };
+            statusForm = f;
+            f.Show();
+            f.Activate();
+        }
+
+        void EnterPairingCode()
+        {
+            using (var f = new Form
+            {
+                Text = "Enter pairing code",
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                StartPosition = FormStartPosition.CenterScreen,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(12),
+                Font = new Font("Segoe UI", 9f),
+                TopMost = true,
+            })
+            {
+                var layout = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true };
+                layout.Controls.Add(new Label
+                {
+                    Text = "Enter the pairing code shown on the other machine\n(its tray icon > Preferences > Show pairing code):",
+                    AutoSize = true,
+                });
+                var box = new TextBox { Width = 380, Font = new Font("Consolas", 11f), CharacterCasing = CharacterCasing.Upper };
+                layout.Controls.Add(box);
+                var buttons = new FlowLayoutPanel { AutoSize = true };
+                var ok = new Button { Text = "Use this code", AutoSize = true, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+                buttons.Controls.AddRange(new Control[] { ok, cancel });
+                layout.Controls.Add(buttons);
+                f.Controls.Add(layout);
+                f.AcceptButton = ok;
+                f.CancelButton = cancel;
+                if (f.ShowDialog() != DialogResult.OK) return;
+
+                string code = SwitchCrypto.Normalize(box.Text);
+                if (code.Length < 16)
+                {
+                    MessageBox.Show("That code is too short. Copy it exactly from the other machine.", "AudioSwitch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                try
+                {
+                    Directory.CreateDirectory(Path.Combine(dir, "local"));
+                    File.WriteAllText(Path.Combine(dir, "local", "key.txt"), code);
+                }
+                catch (Exception e)
+                {
+                    MessageBox.Show("Couldn't save the code: " + e.Message, "AudioSwitch", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                // The sender re-reads key.txt within 5 s; here, switch keys and restart discovery now.
+                if (sending) GoLocal(true, null);
+                crypto = SwitchCrypto.Load(dir);
+                if (discovery != null) discovery.Stop();
+                discovery = null;
+                if (crypto != null && receiver != null) StartDiscovery();
+                if (receiver != null) receiver.Kick();
+                Log("pairing code changed from the tray menu");
+            }
+        }
+
         void ShowPairingCode()
         {
             if (crypto == null)
@@ -868,6 +1048,7 @@ namespace AudioSwitch
         public TrayContext()
         {
             invoker.CreateControl();
+            WatchShowRequests();
             localIcon = MakeIcon(Color.FromArgb(0, 120, 215), "LO");
             sendIcon = MakeIcon(Color.FromArgb(230, 120, 0), "TX");
             recvIcon = MakeIcon(Color.FromArgb(16, 137, 62), "RX");
@@ -881,6 +1062,7 @@ namespace AudioSwitch
             var menu = new ContextMenuStrip();
             menu.Items.Add(new ToolStripMenuItem("AudioSwitch " + AppInfo.Version) { Enabled = false });
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Status...", null, delegate { ShowStatusWindow(); });
             menu.Items.Add("Send my audio to peer / play locally", null, delegate { ToggleSend(); });
             menu.Items.Add("Pull peer's audio here", null, delegate { Pull(); });
             var prefs = new ToolStripMenuItem("Preferences");
@@ -896,11 +1078,12 @@ namespace AudioSwitch
             };
             prefs.DropDownItems.Add(encryptItem);
             prefs.DropDownItems.Add("Show pairing code...", null, delegate { ShowPairingCode(); });
+            prefs.DropDownItems.Add("Enter pairing code...", null, delegate { EnterPairingCode(); });
             prefs.DropDownItems.Add("Set hotkey...", null, delegate { StartCapture(); });
             menu.Items.Add(prefs);
             menu.Items.Add("Exit", null, delegate { Quit(); });
             ni.ContextMenuStrip = menu;
-            ni.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ToggleSend(); };
+            ni.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ShowStatusWindow(); };
             ni.Icon = localIcon;
             ni.Visible = true;
 
@@ -964,13 +1147,7 @@ namespace AudioSwitch
                     Log("WARNING: no pairing code (local\\key.txt): discovery and control are off until there is one");
                 else
                 {
-                    discovery = new Discovery(crypto, InstanceId(), discoveryPort, senderPort, controlPort, Log);
-                    discovery.Changed += delegate
-                    {
-                        SavePeerCache(discovery.PeerAddress, discovery.PeerSenderPort, discovery.PeerControlPort);
-                        receiver.Kick();
-                    };
-                    discovery.Start();
+                    StartDiscovery();
                 }
                 Log("started " + AppInfo.Version + " (encrypt " + (encryptAudio ? "on" : "off") + "): sender " + senderPort +
                     ", control " + controlPort + ", discovery " + discoveryPort +
