@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.0] - 2026-12-04
+
+- **No more IP addresses.** The two machines find each other on the LAN. Every 3 s each one broadcasts a UDP packet (port 8092) signed with the pairing code, and the peer's address is taken from the packet. IP changes, a different dock or Wi-Fi, and new DHCP leases are followed within seconds, and no DHCP reservation is needed. Other pairs on the same LAN are ignored, and stale or replayed packets are rejected.
+- The installer no longer asks for the other machine's address, only the pairing code and hotkey. `/PeerHost=` remains as an optional fixed fallback for scripted installs, used only while discovery hears nothing.
+- The last discovered address is cached (`local\peer-cache.txt`) for an instant reconnect after a restart. Upgrading from 1.0 or 1.1 moves the old fixed address into that cache.
+- Firewall rules now allow the local subnet (TCP 8080, TCP 8091, UDP 8092) instead of one fixed address, since everything on them is encrypted or signed.
+- Control messages are no longer filtered by source address. The signature is the check, so a peer that changes address keeps working.
+- `state.txt` shows where the peer address came from (`peer=[..., discovered N s ago | last seen | configured]`).
+
 ## [1.1.0] - 2026-12-04
 
 - **Encrypted audio, on by default.** Each audio frame is encrypted with AES-256-CTR and authenticated with HMAC-SHA256, using keys derived from a pairing code both machines share. Preferences > Encrypt audio turns it off. Set it the same on both machines. A machine that requires encryption refuses an unencrypted stream instead of playing it. The overhead is microseconds per frame.

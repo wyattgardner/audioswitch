@@ -1,15 +1,17 @@
 # Configures an installed AudioSwitch. Used by the installer and by setup.ps1 (source builds).
-# Layout under -InstallDir: AudioSwitch.exe, NAudio.dll, sender\AudioOverIP-headless.exe, local\network.json.
+# Layout under -InstallDir: AudioSwitch.exe, NAudio.dll, sender\AudioOverIP-headless.exe, local\.
+# The two machines find each other on the LAN by themselves (signed UDP discovery), so no address is needed.
 #
-#   configure.ps1 -PeerHost 192.0.2.20 [-Hotkey F13] [-PairingCode X] [-Firewall]   write config, register logon tasks, start both
-#   configure.ps1                                                   same, reusing the existing local\network.json
-#   configure.ps1 -Stop                                             stop both cleanly and remove the tasks (before an upgrade)
-#   configure.ps1 -Uninstall                                        -Stop, plus remove the firewall rules
+#   configure.ps1 [-Hotkey F13] [-PairingCode X] [-Firewall]   write config, register logon tasks, start both
+#   configure.ps1 -PeerHost 192.0.2.20 ...                      optional fixed peer, only used when discovery can't see it
+#   configure.ps1 -Stop                                         stop both cleanly and remove the tasks (before an upgrade)
+#   configure.ps1 -Uninstall                                    -Stop, plus remove the firewall rules
 param(
     [string]$InstallDir = $PSScriptRoot,
     [string]$PeerHost,
     [int]$Port = 8080,
     [int]$ControlPort = 8091,
+    [int]$DiscoveryPort = 8092,
     # Push hotkey for this machine, e.g. F13 or Ctrl+Alt+F9. Shift plus it becomes pull.
     [string]$Hotkey,
     # Shared secret for audio encryption and signed control messages. Leave out on the first machine to
@@ -76,9 +78,9 @@ function Register-LogonTask($name, $exe, $arguments) {
 
 if ($Stop -or $Uninstall) {
     Stop-AudioSwitch
-    if ($Uninstall -and (Get-NetFirewallRule -DisplayName 'AudioSwitch sender', 'AudioSwitch control' -ErrorAction SilentlyContinue)) {
+    if ($Uninstall -and (Get-NetFirewallRule -DisplayName 'AudioSwitch sender', 'AudioSwitch control', 'AudioSwitch discovery' -ErrorAction SilentlyContinue)) {
         try {
-            Invoke-Elevated "Remove-NetFirewallRule -DisplayName 'AudioSwitch sender','AudioSwitch control' -ErrorAction SilentlyContinue"
+            Invoke-Elevated "Remove-NetFirewallRule -DisplayName 'AudioSwitch sender','AudioSwitch control','AudioSwitch discovery' -ErrorAction SilentlyContinue"
             Say 'Removed firewall rules'
         }
         catch { Say "Firewall rules left in place (admin declined): $($_.Exception.Message)" }
@@ -91,17 +93,24 @@ if (-not (Test-Path $switchExe) -or -not (Test-Path $senderExe)) { throw "AudioS
 # ---- config ----
 $localDir = Join-Path $InstallDir 'local'
 $config = Join-Path $localDir 'network.json'
+$cache = Join-Path $localDir 'peer-cache.txt'
 New-Item -ItemType Directory -Force $localDir | Out-Null
-if ($PeerHost) {
-    [ordered]@{
-        peer        = [ordered]@{ host = $PeerHost; port = $Port; controlPort = $ControlPort }
-        controlPort = $ControlPort
-    } | ConvertTo-Json | Set-Content $config -Encoding ASCII
-    Say "Peer: $PeerHost"
+$net = [ordered]@{ senderPort = $Port; controlPort = $ControlPort; discoveryPort = $DiscoveryPort }
+if (Test-Path $config) {
+    $old = Get-Content $config -Raw | ConvertFrom-Json
+    # Upgrade from 1.0/1.1: the fixed peer address becomes the "last seen" fallback; discovery takes over.
+    if ($old.peer -and $old.peer.host -and -not $PeerHost -and -not (Test-Path $cache)) {
+        $oldControl = if ($old.peer.controlPort) { $old.peer.controlPort } else { $ControlPort }
+        $oldPort = if ($old.peer.port) { $old.peer.port } else { $Port }
+        Set-Content $cache "$($old.peer.host)|$oldPort|$oldControl" -Encoding ASCII
+        Say "Moved the old fixed peer address $($old.peer.host) to the fallback cache; discovery finds the peer from now on"
+    }
 }
-elseif (-not (Test-Path $config)) { throw 'No peer configured. Pass -PeerHost <the other machine''s IP or name>.' }
-$cfg = Get-Content $config -Raw | ConvertFrom-Json
-
+if ($PeerHost) {
+    $net.peer = [ordered]@{ host = $PeerHost; port = $Port; controlPort = $ControlPort }
+    Say "Fixed fallback peer: $PeerHost"
+}
+$net | ConvertTo-Json | Set-Content $config -Encoding ASCII
 # ---- pairing code ----
 $keyFile = Join-Path $localDir 'key.txt'
 $prefsFile = Join-Path $InstallDir 'prefs.txt'
@@ -146,21 +155,18 @@ $render = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyC
     Where-Object { $_.InstanceId -like 'SWD\MMDEVAPI\{0.0.0.00000000}*' })
 if ($render.Count -eq 0) { Say 'WARNING: no active playback device. The sender has nothing to capture until one is connected or enabled.' }
 
-# ---- firewall: inbound sender and control ports, from the peer only ----
+# ---- firewall: AudioSwitch's ports, from the local subnet ----
+# The peer's address can change, so the rules allow the local subnet. Audio is encrypted and every control
+# message and discovery beacon is signed with the pairing code.
 if ($Firewall) {
-    $addrs = @([System.Net.Dns]::GetHostAddresses($cfg.peer.host) | Where-Object AddressFamily -eq 'InterNetwork' | ForEach-Object { $_.ToString() })
-    if ($addrs.Count -eq 0) { Say "WARNING: couldn't resolve $($cfg.peer.host); no firewall rules added." }
-    else {
-        $list = ($addrs | ForEach-Object { "'$_'" }) -join ','
-        $cmd = "Remove-NetFirewallRule -DisplayName 'AudioSwitch sender','AudioSwitch control' -ErrorAction SilentlyContinue; " +
-               "New-NetFirewallRule -DisplayName 'AudioSwitch sender' -Direction Inbound -Protocol TCP -LocalPort $($cfg.peer.port) -RemoteAddress $list -Action Allow | Out-Null; " +
-               "New-NetFirewallRule -DisplayName 'AudioSwitch control' -Direction Inbound -Protocol TCP -LocalPort $($cfg.controlPort) -RemoteAddress $list -Action Allow | Out-Null"
-        try { Invoke-Elevated $cmd; Say "Firewall: allowed TCP $($cfg.peer.port) and $($cfg.controlPort) inbound from $($addrs -join ', ')" }
-        catch { Say "WARNING: firewall rules not added (admin declined). Command: $cmd" }
-    }
+    $cmd = "Remove-NetFirewallRule -DisplayName 'AudioSwitch sender','AudioSwitch control','AudioSwitch discovery' -ErrorAction SilentlyContinue; " +
+           "New-NetFirewallRule -DisplayName 'AudioSwitch sender' -Direction Inbound -Protocol TCP -LocalPort $Port -RemoteAddress LocalSubnet -Action Allow | Out-Null; " +
+           "New-NetFirewallRule -DisplayName 'AudioSwitch control' -Direction Inbound -Protocol TCP -LocalPort $ControlPort -RemoteAddress LocalSubnet -Action Allow | Out-Null; " +
+           "New-NetFirewallRule -DisplayName 'AudioSwitch discovery' -Direction Inbound -Protocol UDP -LocalPort $DiscoveryPort -RemoteAddress LocalSubnet -Action Allow | Out-Null"
+    try { Invoke-Elevated $cmd; Say "Firewall: allowed TCP $Port, TCP $ControlPort and UDP $DiscoveryPort inbound from the local subnet" }
+    catch { Say "WARNING: firewall rules not added (admin declined). Command: $cmd" }
 }
-
 Stop-AudioSwitch
-Register-LogonTask $senderTask $senderExe "-port $($cfg.peer.port) -keyfile `"$keyFile`" -prefsfile `"$prefsFile`""
+Register-LogonTask $senderTask $senderExe "-port $Port -keyfile `"$keyFile`" -prefsfile `"$prefsFile`""
 Register-LogonTask $switchTask $switchExe $null
 Say "Configured. AudioSwitch state: $InstallDir\state.txt"

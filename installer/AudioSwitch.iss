@@ -1,5 +1,6 @@
 ; Inno Setup script for AudioSwitch. Built by build-release.ps1, which stages the files and passes AppVersion and Stage.
-; Silent install: AudioSwitch-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /PeerHost=192.0.2.20 [/Hotkey=F13] [/PairingCode=XXXX-...] [/NoFirewall]
+; Silent install: AudioSwitch-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES [/PairingCode=XXXX-...] [/Hotkey=F13] [/NoFirewall] [/PeerHost=fallback]
+; [UninstallDelete] also covers the discovery cache and instance id under {app}\local.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -82,38 +83,26 @@ end;
 procedure InitializeWizard;
 begin
   PeerPage := CreateInputQueryPage(wpSelectDir,
-    'Other machine', 'Which machine do you switch audio with?',
-    'Enter the other machine''s IP address or name. A DHCP reservation keeps it from changing. ' +
-    'Then pick this machine''s hotkey: it sends this machine''s audio to the other one, and Shift plus it pulls the other machine''s audio here.');
-  PeerPage.Add('Other machine''s IP address or name:', False);
-  PeerPage.Add('Hotkey on this machine (for example F13 or Ctrl+Alt+F9):', False);
+    'Pairing', 'Pair this machine with the other one',
+    'The two machines find each other on your network by themselves. They only need the same pairing code. ' +
+    'Pick this machine''s hotkey too: it sends this machine''s audio to the other one, and Shift plus it pulls the other machine''s audio here.');
   PeerPage.Add('Pairing code from the other machine (leave blank on the first machine, or to keep the current code):', False);
-  PeerPage.Values[0] := ParamOrPrevious('PeerHost', '');
-  PeerPage.Values[1] := ParamOrPrevious('Hotkey', 'F13');
+  PeerPage.Add('Hotkey on this machine (for example F13 or Ctrl+Alt+F9):', False);
   // Not stored with the other answers: it's a secret.
-  PeerPage.Values[2] := ExpandConstant('{param:PairingCode|}');
+  PeerPage.Values[0] := ExpandConstant('{param:PairingCode|}');
+  PeerPage.Values[1] := ParamOrPrevious('Hotkey', 'F13');
 
   FirewallPage := CreateInputOptionPage(PeerPage.ID,
     'Windows Firewall', 'Let the other machine connect?',
-    'AudioSwitch listens on TCP 8080 (audio) and 8091 (switching). The rules allow only the other machine''s address. Adding them asks for admin rights once.',
+    'AudioSwitch uses TCP 8080 (audio), TCP 8091 (switching) and UDP 8092 (finding the other machine). ' +
+    'The rules allow your local network only; everything on them is encrypted or signed with the pairing code. Adding them asks for admin rights once.',
     False, False);
-  FirewallPage.Add('Allow the other machine through Windows Firewall');
+  FirewallPage.Add('Allow AudioSwitch through Windows Firewall on the local network');
   FirewallPage.Values[0] := not HasParam('/NoFirewall');
-end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
-begin
-  Result := True;
-  if (CurPageID = PeerPage.ID) and (Trim(PeerPage.Values[0]) = '') then
-  begin
-    MsgBox('Enter the other machine''s IP address or name.', mbError, MB_OK);
-    Result := False;
-  end;
 end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 begin
-  SetPreviousData(PreviousDataKey, 'PeerHost', Trim(PeerPage.Values[0]));
   SetPreviousData(PreviousDataKey, 'Hotkey', Trim(PeerPage.Values[1]));
 end;
 
@@ -147,12 +136,13 @@ begin
     exit;
   HadKey := FileExists(ExpandConstant('{app}\local\key.txt'));
   Args := '-File "' + ExpandConstant('{app}\configure.ps1') + '" -InstallDir "' + ExpandConstant('{app}') + '"';
-  if Trim(PeerPage.Values[0]) <> '' then
-    Args := Args + ' -PeerHost "' + Trim(PeerPage.Values[0]) + '"';
+  // Optional fixed fallback peer, for scripted installs only.
+  if ExpandConstant('{param:PeerHost|}') <> '' then
+    Args := Args + ' -PeerHost "' + ExpandConstant('{param:PeerHost|}') + '"';
   if Trim(PeerPage.Values[1]) <> '' then
     Args := Args + ' -Hotkey "' + Trim(PeerPage.Values[1]) + '"';
-  if Trim(PeerPage.Values[2]) <> '' then
-    Args := Args + ' -PairingCode "' + Trim(PeerPage.Values[2]) + '"';
+  if Trim(PeerPage.Values[0]) <> '' then
+    Args := Args + ' -PairingCode "' + Trim(PeerPage.Values[0]) + '"';
   if FirewallPage.Values[0] then
     Args := Args + ' -Firewall';
   if RunPowerShell(Args) <> 0 then
@@ -161,7 +151,7 @@ begin
       ExpandConstant('{app}\install.log') + '.', mbError, MB_OK, IDOK);
     exit;
   end;
-  if (not HadKey) and (Trim(PeerPage.Values[2]) = '') and
+  if (not HadKey) and (Trim(PeerPage.Values[0]) = '') and
      LoadStringFromFile(ExpandConstant('{app}\local\key.txt'), Code) then
     SuppressibleMsgBox('This machine''s new pairing code:' + #13#10#13#10 + GroupedCode(Trim(String(Code))) + #13#10#13#10 +
       'Enter it when you install AudioSwitch on the other machine. You can show it again any time from the tray icon: Preferences > Show pairing code.',

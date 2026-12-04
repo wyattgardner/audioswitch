@@ -1,8 +1,10 @@
 # Builds AudioSwitch and the headless sender from source and installs them, the same layout the installer uses.
 # Most people should use the installer from the GitHub release instead. This needs git and Go 1.26+.
 #
-#   ./setup.ps1 -PeerHost 192.0.2.20 [-Hotkey F13]    first run
-#   ./setup.ps1                                        later runs (reuses the installed config)
+#   ./setup.ps1 [-PairingCode X] [-Hotkey F13]    first machine: leave out -PairingCode to generate one;
+#                                                  second machine: pass the first machine's code
+#   ./setup.ps1                                    later runs (reuses the installed config and code)
+# The machines find each other on the LAN. -PeerHost only adds a fixed fallback address.
 param(
     [string]$PeerHost,
     [int]$Port = 8080,

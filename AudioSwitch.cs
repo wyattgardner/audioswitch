@@ -101,20 +101,29 @@ namespace AudioSwitch
         public volatile string Status = "starting";
         public long Bytes;
 
-        readonly string host;
-        readonly int port;
+        readonly Func<string> host;
+        readonly Func<int> port;
         readonly Func<SwitchCrypto> crypto;
         readonly Func<bool> requireEncryption;
         volatile bool stop;
         ClientWebSocket ws;
-        readonly ManualResetEvent wake = new ManualResetEvent(false);
+        readonly AutoResetEvent wake = new AutoResetEvent(false);
 
-        public Receiver(string host, int port, Func<SwitchCrypto> crypto, Func<bool> requireEncryption)
+        // host and port are read on every connection attempt, so a peer that moves is followed.
+        public Receiver(Func<string> host, Func<int> port, Func<SwitchCrypto> crypto, Func<bool> requireEncryption)
         {
             this.host = host;
             this.port = port;
             this.crypto = crypto;
             this.requireEncryption = requireEncryption;
+        }
+
+        // Drop the current connection and reconnect now (the peer's address changed).
+        public void Kick()
+        {
+            wake.Set();
+            var w = ws;
+            if (w != null) { try { w.Abort(); } catch { } }
         }
 
         public bool Connected { get { return Status.StartsWith("connected"); } }
@@ -141,8 +150,10 @@ namespace AudioSwitch
                 WasapiOut output = null;
                 try
                 {
+                    string h = host();
+                    if (string.IsNullOrEmpty(h)) throw new StatusException("looking for the other machine on the LAN");
                     Status = "connecting";
-                    string baseHost = host + ":" + port;
+                    string baseHost = h + ":" + port();
 
                     // An AudioSwitch sender says whether it encrypts. A plain Audio Over IP sender has no
                     // such endpoint (404) and always sends unencrypted audio.
@@ -263,7 +274,7 @@ namespace AudioSwitch
     // tag for audio frames (must match sender/audioswitch.go), and HMAC-SHA256 for control messages.
     class SwitchCrypto
     {
-        readonly byte[] macKey, ctlKey;
+        readonly byte[] macKey, ctlKey, discKey;
         readonly ICryptoTransform ecb;
         readonly Dictionary<string, long> seenNonces = new Dictionary<string, long>();
         public readonly string Code;
@@ -277,7 +288,16 @@ namespace AudioSwitch
             ecb = aes.CreateEncryptor();
             macKey = Hkdf32(ikm, salt, "audio-mac");
             ctlKey = Hkdf32(ikm, salt, "control");
+            discKey = Hkdf32(ikm, salt, "discovery");
         }
+
+        public string BeaconMac(string body)
+        {
+            using (var h = new HMACSHA256(discKey))
+                return BitConverter.ToString(h.ComputeHash(Encoding.ASCII.GetBytes(body)), 0, 16).Replace("-", "").ToLowerInvariant();
+        }
+
+        public bool CheckBeacon(string body, string mac) { return SameText(BeaconMac(body), mac); }
 
         public static string Normalize(string s)
         {
@@ -407,6 +427,161 @@ namespace AudioSwitch
         }
     }
 
+    // LAN discovery, so nobody has to configure an address. Every 3 s each AudioSwitch broadcasts
+    //   AS1|instance-id|sender-port|control-port|unix-ms|nonce|mac
+    // on UDP discoveryPort to every local IPv4 subnet, signed with a key derived from the pairing code.
+    // The peer is wherever a valid, fresh beacon from another install came from; other pairs on the same
+    // LAN use other codes and are ignored.
+    class Discovery
+    {
+        public volatile string PeerAddress;
+        public volatile int PeerSenderPort, PeerControlPort;
+        public event Action Changed;
+        long lastSeenTicks;
+
+        readonly SwitchCrypto crypto;
+        readonly string instanceId;
+        readonly int port, senderPort, controlPort;
+        readonly Action<string> log;
+        readonly Dictionary<string, long> seenNonces = new Dictionary<string, long>();
+        UdpClient listener;
+        volatile bool stop;
+        string lastOtherInstance;
+
+        public Discovery(SwitchCrypto crypto, string instanceId, int port, int senderPort, int controlPort, Action<string> log)
+        {
+            this.crypto = crypto;
+            this.instanceId = instanceId;
+            this.port = port;
+            this.senderPort = senderPort;
+            this.controlPort = controlPort;
+            this.log = log;
+        }
+
+        public bool Fresh { get { return DateTime.UtcNow.Ticks - Interlocked.Read(ref lastSeenTicks) < TimeSpan.FromSeconds(30).Ticks; } }
+
+        public double SecondsSinceSeen { get { return TimeSpan.FromTicks(DateTime.UtcNow.Ticks - Interlocked.Read(ref lastSeenTicks)).TotalSeconds; } }
+
+        public void Start()
+        {
+            listener = new UdpClient();
+            listener.ExclusiveAddressUse = false;
+            listener.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            listener.Client.Bind(new IPEndPoint(IPAddress.Any, port));
+            foreach (ThreadStart body in new ThreadStart[] { Listen, Announce })
+            {
+                var t = new Thread(body);
+                t.IsBackground = true;
+                t.Start();
+            }
+        }
+
+        public void Stop()
+        {
+            stop = true;
+            try { listener.Close(); } catch { }
+        }
+
+        static long NowMs() { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); }
+
+        void Announce()
+        {
+            var rng = new RNGCryptoServiceProvider();
+            while (!stop)
+            {
+                var r = new byte[8];
+                rng.GetBytes(r);
+                string body = "AS1|" + instanceId + "|" + senderPort + "|" + controlPort + "|" + NowMs() + "|" +
+                              BitConverter.ToString(r).Replace("-", "").ToLowerInvariant();
+                byte[] pkt = Encoding.ASCII.GetBytes(body + "|" + crypto.BeaconMac(body));
+                foreach (var target in BroadcastTargets())
+                {
+                    try
+                    {
+                        using (var u = new UdpClient(new IPEndPoint(target.Item1, 0)))
+                        {
+                            u.EnableBroadcast = true;
+                            u.Send(pkt, pkt.Length, new IPEndPoint(target.Item2, port));
+                        }
+                    }
+                    catch { }
+                }
+                Thread.Sleep(3000);
+            }
+        }
+
+        // (local address, subnet broadcast address) for every IPv4 subnet that's up, skipping loopback,
+        // link-local and the 100.64.0.0/10 range VPNs such as Tailscale use.
+        static IEnumerable<Tuple<IPAddress, IPAddress>> BroadcastTargets()
+        {
+            var list = new List<Tuple<IPAddress, IPAddress>>();
+            foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork || ua.IPv4Mask == null) continue;
+                    byte[] ip = ua.Address.GetAddressBytes(), mask = ua.IPv4Mask.GetAddressBytes();
+                    if (ip[0] == 169 && ip[1] == 254) continue;
+                    if (ip[0] == 100 && (ip[1] & 0xC0) == 64) continue;
+                    if (mask[0] == 255 && mask[1] == 255 && mask[2] == 255 && mask[3] == 255) continue;
+                    var b = new byte[4];
+                    for (int i = 0; i < 4; i++) b[i] = (byte)(ip[i] | ~mask[i]);
+                    list.Add(Tuple.Create(ua.Address, new IPAddress(b)));
+                }
+            }
+            return list;
+        }
+
+        void Listen()
+        {
+            var from = new IPEndPoint(IPAddress.Any, 0);
+            while (!stop)
+            {
+                byte[] d;
+                try { d = listener.Receive(ref from); }
+                catch { if (stop) return; Thread.Sleep(200); continue; }
+                try { Handle(Encoding.ASCII.GetString(d), from.Address); } catch { }
+            }
+        }
+
+        void Handle(string s, IPAddress from)
+        {
+            var p = s.Split('|');
+            if (p.Length != 7 || p[0] != "AS1") return;
+            if (!crypto.CheckBeacon(string.Join("|", p, 0, 6), p[6])) return;
+            if (p[1] == instanceId) return;
+            long ts;
+            if (!long.TryParse(p[4], out ts) || Math.Abs(NowMs() - ts) > 30000) return;
+            long now = NowMs();
+            lock (seenNonces)
+            {
+                foreach (var old in seenNonces.Where(kv => now - kv.Value > 60000).Select(kv => kv.Key).ToList()) seenNonces.Remove(old);
+                if (seenNonces.ContainsKey(p[5])) return;
+                seenNonces[p[5]] = now;
+            }
+            int sp, cp;
+            if (!int.TryParse(p[2], out sp) || !int.TryParse(p[3], out cp)) return;
+            if (from.IsIPv4MappedToIPv6) from = from.MapToIPv4();
+            string addr = from.ToString();
+            if (lastOtherInstance != null && lastOtherInstance != p[1])
+                log("discovery: another AudioSwitch with this pairing code at " + addr + "; using the most recent one");
+            lastOtherInstance = p[1];
+            Interlocked.Exchange(ref lastSeenTicks, DateTime.UtcNow.Ticks);
+            bool changed = addr != PeerAddress || sp != PeerSenderPort || cp != PeerControlPort;
+            PeerAddress = addr;
+            PeerSenderPort = sp;
+            PeerControlPort = cp;
+            if (changed)
+            {
+                log("discovery: peer at " + addr + " (sender " + sp + ", control " + cp + ")");
+                var h = Changed;
+                if (h != null) h();
+            }
+        }
+    }
+
     // Line protocol between the two AudioSwitch instances on TCP controlPort, every line and reply signed
     // with the pairing code (see SwitchCrypto.Sign):
     //   SENDING 1|0  the peer started or stopped sending its audio to us. Replies "OK receiver=connected|offline".
@@ -461,10 +636,53 @@ namespace AudioSwitch
 
         Receiver receiver;
         string configError = "";
-        string peerHost;
-        int peerControlPort = 8091, controlPort = 8091;
+        // This machine's ports (from local\network.json, all optional).
+        int senderPort = 8080, controlPort = 8091, discoveryPort = 8092;
+        // Optional fixed peer (for scripted installs); discovery wins whenever it has heard the peer recently.
+        string configuredHost;
+        int configuredSenderPort = 8080, configuredControlPort = 8091;
+        // Last address discovery found, so a restart can reach the peer before its first beacon.
+        string cachedHost;
+        int cachedSenderPort = 8080, cachedControlPort = 8091;
+        Discovery discovery;
+
+        string CurrentPeerHost
+        {
+            get
+            {
+                if (discovery != null && discovery.Fresh) return discovery.PeerAddress;
+                return !string.IsNullOrEmpty(configuredHost) ? configuredHost : cachedHost;
+            }
+        }
+
+        int CurrentPeerSenderPort
+        {
+            get
+            {
+                if (discovery != null && discovery.Fresh) return discovery.PeerSenderPort;
+                return !string.IsNullOrEmpty(configuredHost) ? configuredSenderPort : cachedSenderPort;
+            }
+        }
+
+        int CurrentPeerControlPort
+        {
+            get
+            {
+                if (discovery != null && discovery.Fresh) return discovery.PeerControlPort;
+                return !string.IsNullOrEmpty(configuredHost) ? configuredControlPort : cachedControlPort;
+            }
+        }
+
+        string PeerSource
+        {
+            get
+            {
+                if (discovery != null && discovery.Fresh) return "discovered " + (int)discovery.SecondsSinceSeen + " s ago";
+                if (!string.IsNullOrEmpty(configuredHost)) return "configured";
+                return cachedHost != null ? "last seen" : "not found yet";
+            }
+        }
         TcpListener listener;
-        HashSet<string> peerAddrs = new HashSet<string>();
 
         volatile bool sending;
         string mutedDeviceId;
@@ -707,40 +925,95 @@ namespace AudioSwitch
 
         // ---- configuration ----
 
+        static int Int(Dictionary<string, object> d, string key, int fallback)
+        {
+            return d != null && d.ContainsKey(key) ? Convert.ToInt32(d[key]) : fallback;
+        }
+
+        string PeerCachePath { get { return Path.Combine(dir, "local", "peer-cache.txt"); } }
+
+        // local\network.json is optional: ports, plus an optional fixed peer host. Discovery finds the peer.
         void LoadNetwork()
         {
-            string path = Path.Combine(dir, "local", "network.json");
             try
             {
-                var root = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(File.ReadAllText(path));
-                var peer = (Dictionary<string, object>)root["peer"];
-                peerHost = (string)peer["host"];
-                int port = peer.ContainsKey("port") ? Convert.ToInt32(peer["port"]) : 8080;
-                if (peer.ContainsKey("controlPort")) peerControlPort = Convert.ToInt32(peer["controlPort"]);
-                if (root.ContainsKey("controlPort")) controlPort = Convert.ToInt32(root["controlPort"]);
-                ResolvePeer();
+                Directory.CreateDirectory(Path.Combine(dir, "local"));
+                string path = Path.Combine(dir, "local", "network.json");
+                if (File.Exists(path))
+                {
+                    var root = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(File.ReadAllText(path));
+                    var peer = root.ContainsKey("peer") ? root["peer"] as Dictionary<string, object> : null;
+                    controlPort = Int(root, "controlPort", controlPort);
+                    discoveryPort = Int(root, "discoveryPort", discoveryPort);
+                    senderPort = Int(root, "senderPort", Int(peer, "port", senderPort));
+                    if (peer != null && peer.ContainsKey("host") && !string.IsNullOrWhiteSpace(peer["host"] as string))
+                    {
+                        configuredHost = ((string)peer["host"]).Trim();
+                        configuredSenderPort = Int(peer, "port", senderPort);
+                        configuredControlPort = Int(peer, "controlPort", controlPort);
+                    }
+                }
+                LoadPeerCache();
 
-                receiver = new Receiver(peerHost, port, () => crypto, () => encryptAudio);
+                receiver = new Receiver(() => CurrentPeerHost, () => CurrentPeerSenderPort, () => crypto, () => encryptAudio);
                 receiver.Feed = false;
                 receiver.Start();
                 StartControlServer();
-                if (crypto == null) Log("WARNING: no pairing code (local\\key.txt): control messages are refused until there is one");
-                Log("started " + AppInfo.Version + " (encrypt " + (encryptAudio ? "on" : "off") + "): peer " + peerHost + ":" + port + " control " + peerControlPort + ", listening on " + controlPort + ", feed OFF, mode LOCAL");
+
+                if (crypto == null)
+                    Log("WARNING: no pairing code (local\\key.txt): discovery and control are off until there is one");
+                else
+                {
+                    discovery = new Discovery(crypto, InstanceId(), discoveryPort, senderPort, controlPort, Log);
+                    discovery.Changed += delegate
+                    {
+                        SavePeerCache(discovery.PeerAddress, discovery.PeerSenderPort, discovery.PeerControlPort);
+                        receiver.Kick();
+                    };
+                    discovery.Start();
+                }
+                Log("started " + AppInfo.Version + " (encrypt " + (encryptAudio ? "on" : "off") + "): sender " + senderPort +
+                    ", control " + controlPort + ", discovery " + discoveryPort +
+                    (configuredHost != null ? ", configured peer " + configuredHost : "") +
+                    (cachedHost != null ? ", last seen peer " + cachedHost : "") + ", feed OFF, mode LOCAL");
             }
             catch (Exception e)
             {
                 configError = "config error: " + e.Message;
-                Notify(4000, "AudioSwitch", "Can't read " + path, ToolTipIcon.Warning);
+                Log(configError);
+                Notify(4000, "AudioSwitch", configError, ToolTipIcon.Warning);
             }
         }
 
-        void ResolvePeer()
+        // A random id per install, so discovery ignores this machine's own beacons.
+        string InstanceId()
         {
-            var set = new HashSet<string>();
-            try { foreach (var a in Dns.GetHostAddresses(peerHost)) set.Add(a.ToString()); } catch { }
-            set.Add("127.0.0.1");
-            set.Add("::1");
-            peerAddrs = set;
+            string path = Path.Combine(dir, "local", "instance.txt");
+            try { if (File.Exists(path)) return File.ReadAllText(path).Trim(); } catch { }
+            string id = Guid.NewGuid().ToString("N");
+            try { File.WriteAllText(path, id); } catch { }
+            return id;
+        }
+
+        void LoadPeerCache()
+        {
+            try
+            {
+                if (!File.Exists(PeerCachePath)) return;
+                var p = File.ReadAllText(PeerCachePath).Trim().Split('|');
+                cachedHost = p[0];
+                cachedSenderPort = int.Parse(p[1]);
+                cachedControlPort = int.Parse(p[2]);
+            }
+            catch { }
+        }
+
+        void SavePeerCache(string host, int sender, int control)
+        {
+            cachedHost = host;
+            cachedSenderPort = sender;
+            cachedControlPort = control;
+            try { File.WriteAllText(PeerCachePath, host + "|" + sender + "|" + control); } catch { }
         }
 
         // ---- control channel ----
@@ -765,13 +1038,9 @@ namespace AudioSwitch
 
         void Handle(TcpClient c)
         {
+            // No address check: the peer's address can change, and every message must carry a valid signature.
             var remote = ((IPEndPoint)c.Client.RemoteEndPoint).Address;
             if (remote.IsIPv4MappedToIPv6) remote = remote.MapToIPv4();
-            if (!peerAddrs.Contains(remote.ToString()))
-            {
-                ResolvePeer();
-                if (!peerAddrs.Contains(remote.ToString())) { Log("control: rejected connection from " + remote); return; }
-            }
             var s = c.GetStream();
             s.ReadTimeout = 2000;
             string raw = new StreamReader(s, Encoding.ASCII).ReadLine();
@@ -829,19 +1098,19 @@ namespace AudioSwitch
             if (sending) { GoLocal(true, null); return; }
             if (receiver == null) { Notify(3000, "AudioSwitch", configError, ToolTipIcon.Warning); return; }
 
-            string reply = PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 1");
+            string reply = PeerLink.Ask(crypto, CurrentPeerHost, CurrentPeerControlPort, "SENDING 1");
             Log("control out: 'SENDING 1' -> " + (reply ?? "no answer"));
             if (reply == null || !reply.StartsWith("OK"))
             {
                 peerState = "unreachable";
                 // The peer may have acted on it even if the answer got lost, so take it back.
-                ThreadPool.QueueUserWorkItem(delegate { PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 0"); });
+                ThreadPool.QueueUserWorkItem(delegate { PeerLink.Ask(crypto, CurrentPeerHost, CurrentPeerControlPort, "SENDING 0"); });
                 Notify(3000, "AudioSwitch", "Peer AudioSwitch isn't answering. Your audio stays here.", ToolTipIcon.Warning);
                 return;
             }
             if (!reply.Contains("receiver=connected"))
             {
-                PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 0");
+                PeerLink.Ask(crypto, CurrentPeerHost, CurrentPeerControlPort, "SENDING 0");
                 peerState = "reachable, not receiving";
                 Notify(3000, "AudioSwitch", "Peer isn't connected to your sender. Your audio stays here.", ToolTipIcon.Warning);
                 return;
@@ -863,17 +1132,17 @@ namespace AudioSwitch
             sending = false;
             if (was) Log("mode LOCAL (" + (why ?? "toggled back") + ")");
             MuteEndpoint(false);
-            if (notifyPeer && peerHost != null)
-                ThreadPool.QueueUserWorkItem(delegate { PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 0"); });
+            if (notifyPeer && CurrentPeerHost != null)
+                ThreadPool.QueueUserWorkItem(delegate { PeerLink.Ask(crypto, CurrentPeerHost, CurrentPeerControlPort, "SENDING 0"); });
             if (was) Notify(1500, "Audio", why ?? "Playing your audio here", ToolTipIcon.None);
             UpdateUi();
         }
 
         void Pull()
         {
-            if (peerHost == null) return;
+            if (CurrentPeerHost == null) return;
             if (sending) GoLocal(true, null);
-            string reply = PeerLink.Ask(crypto, peerHost, peerControlPort,"TOGGLE");
+            string reply = PeerLink.Ask(crypto, CurrentPeerHost, CurrentPeerControlPort, "TOGGLE");
             Log("control out: 'TOGGLE' -> " + (reply ?? "no answer"));
             Notify(2000, "Audio", reply == null ? "Peer AudioSwitch isn't answering" : "Asked the peer to toggle sending", ToolTipIcon.None);
         }
@@ -925,7 +1194,7 @@ namespace AudioSwitch
                 bool s = sending;
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    string reply = PeerLink.Ask(crypto, peerHost, peerControlPort,s ? "SENDING 1" : "SENDING 0");
+                    string reply = PeerLink.Ask(crypto, CurrentPeerHost, CurrentPeerControlPort, s ? "SENDING 1" : "SENDING 0");
                     bool lost = reply == null || (s && !reply.Contains("receiver=connected"));
                     peerState = reply == null ? "unreachable" : (lost ? "not receiving" : "ok");
                     if (s && lost && ++peerMisses >= 3)
@@ -973,6 +1242,7 @@ namespace AudioSwitch
                     " receiver=[" + ReceiverStatus + "] bytes=" + (receiver != null ? Interlocked.Read(ref receiver.Bytes) : 0) +
                     " peer-control=[" + peerState + "] endpoint-muted=" + (mutedDeviceId != null ? "yes" : "no") +
                     " rx-muted=" + rxMuted.Count +
+                    " peer=[" + (CurrentPeerHost ?? "none") + ", " + PeerSource + "]" +
                     " encrypt=" + (encryptAudio ? "on" : "off") + " pairing-code=" + (crypto != null ? "set" : "MISSING") +
                     " time=" + DateTime.Now.ToString("s"));
             }
@@ -1088,9 +1358,10 @@ namespace AudioSwitch
             {
                 sending = false;
                 MuteEndpoint(false);
-                if (peerHost != null) PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 0");
+                if (CurrentPeerHost != null) PeerLink.Ask(crypto, CurrentPeerHost, CurrentPeerControlPort, "SENDING 0");
             }
             if (receiver != null) { receiver.Feed = false; receiver.Stop(); }
+            if (discovery != null) discovery.Stop();
             RestoreOthers("exit");
             if (listener != null) { try { listener.Stop(); } catch { } }
             hk.Dispose();

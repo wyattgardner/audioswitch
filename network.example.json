@@ -1,8 +1,10 @@
 {
+  "senderPort": 8080,
+  "controlPort": 8091,
+  "discoveryPort": 8092,
   "peer": {
-    "host": "192.0.2.20",
+    "host": "optional-fixed-fallback.example",
     "port": 8080,
     "controlPort": 8091
-  },
-  "controlPort": 8091
+  }
 }
