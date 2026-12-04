@@ -29,7 +29,7 @@ With one keyboard on a KVM, the key goes to whichever machine the KVM has select
 - Sending only starts if the other AudioSwitch answers and is connected to this machine's sender. Otherwise you get a balloon and the audio stays put. If the other machine disappears while you're sending, this machine goes back to local after about 15 seconds.
 - Tray icon: blue **LO** (playing locally), orange **TX** (sending), green **RX** (playing the other machine's audio). Left-click opens the status window. Right-click has Status..., the send and pull actions, **Preferences** and **Exit**.
 - **Preferences > Encrypt audio** (on by default; set it the same on both machines) and **Preferences > Show pairing code...** (shows it and copies it) and **Enter pairing code...** (switches to another code without reinstalling).
-- **Preferences > Show notifications** turns Windows notifications for switches and errors on or off. It's off by default and saved per machine in `prefs.txt`. **Preferences > Set hotkey...** binds any key (Shift plus that key becomes pull). Its own prompts always show.
+- **Preferences > Show notifications** turns Windows notifications for switches and errors on or off. It's off by default and saved per machine in `prefs.txt`. **Preferences > Set hotkey...** (also in the status window) opens a dialog: click the box and press the new key or combination. It shows the matching pull key, and has Save, Reset to F13 and Cancel. The current hotkey is paused while the dialog is open, so pressing it there doesn't switch audio.
 - Exit, or a crash followed by restart, unmutes anything AudioSwitch muted.
 
 ## Install (on each machine)
@@ -117,7 +117,7 @@ What to tell IT about each file:
 
 - **AudioSwitch.exe** (built from `AudioSwitch.cs` in this repo, C#/.NET Framework 4, NAudio 1.10.0)
   - Per-user tray app started by a logon task, with no admin rights and no service.
-  - Registers one global hotkey (default F13, plus Shift+F13) through `RegisterHotKey`. A low-level keyboard hook runs only while the user picks a new hotkey in the menu, for up to 20 s.
+  - Registers one global hotkey (default F13, plus Shift+F13) through `RegisterHotKey`. It uses no keyboard hook: a new hotkey is picked in a normal dialog window.
   - Connects to the other machine's sender on TCP 8080 (HTTP plus websocket) and plays that audio with NAudio/WASAPI.
   - Listens on TCP 8091 for one-line commands (`SENDING 1|0`, `TOGGLE`, and `QUIT` from this machine only). It rejects any line that isn't signed with the pairing code (HMAC-SHA256 with a timestamp and a one-time nonce). It also connects to the peer's 8091.
   - Sends and listens for LAN discovery packets on UDP 8092: a broadcast every 3 s to each local IPv4 subnet, signed with a key derived from the pairing code.

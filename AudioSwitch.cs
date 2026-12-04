@@ -85,6 +85,13 @@ namespace AudioSwitch
 
         public static uint PullMod(uint mod) { return mod ^ 0x0004; }
 
+        public void Unregister()
+        {
+            UnregisterHotKey(Handle, Push);
+            UnregisterHotKey(Handle, Pull);
+            Registered = false;
+        }
+
         public bool Rebind(uint mod, uint vk)
         {
             UnregisterHotKey(Handle, Push);
@@ -628,19 +635,9 @@ namespace AudioSwitch
 
     class TrayContext : ApplicationContext
     {
-        [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, LowLevelProc p, IntPtr mod, uint tid);
-        [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr h);
-        [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int n, IntPtr w, IntPtr l);
-        [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string n);
-        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
-        delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
 
         uint hkMod = 0, hkVk = 0x7C;
         string hkName = "F13";
-        LowLevelProc hookProc;
-        IntPtr hookHandle = IntPtr.Zero;
-        Timer captureTimeout = new Timer();
-        string lastCapture = "";
 
         NotifyIcon ni = new NotifyIcon();
         Timer timer = new Timer();
@@ -906,11 +903,13 @@ namespace AudioSwitch
             var pull = new Button { Text = "Pull its audio here", AutoSize = true };
             var copy = new Button { Text = "Copy pairing code", AutoSize = true };
             var enter = new Button { Text = "Enter pairing code...", AutoSize = true };
+            var setKey = new Button { Text = "Set hotkey...", AutoSize = true };
+            setKey.Click += delegate { SetHotkeyDialog(); };
             send.Click += delegate { ToggleSend(); };
             pull.Click += delegate { Pull(); };
             copy.Click += delegate { if (crypto != null) { try { Clipboard.SetText(SwitchCrypto.Grouped(crypto.Code)); copy.Text = "Copied"; } catch { } } };
             enter.Click += delegate { EnterPairingCode(); };
-            buttons.Controls.AddRange(new Control[] { send, pull, copy, enter });
+            buttons.Controls.AddRange(new Control[] { send, pull, copy, enter, setKey });
             layout.Controls.Add(buttons);
             layout.SetColumnSpan(buttons, 2);
             f.Controls.Add(layout);
@@ -1079,7 +1078,7 @@ namespace AudioSwitch
             prefs.DropDownItems.Add(encryptItem);
             prefs.DropDownItems.Add("Show pairing code...", null, delegate { ShowPairingCode(); });
             prefs.DropDownItems.Add("Enter pairing code...", null, delegate { EnterPairingCode(); });
-            prefs.DropDownItems.Add("Set hotkey...", null, delegate { StartCapture(); });
+            prefs.DropDownItems.Add("Set hotkey...", null, delegate { SetHotkeyDialog(); });
             menu.Items.Add(prefs);
             menu.Items.Add("Exit", null, delegate { Quit(); });
             ni.ContextMenuStrip = menu;
@@ -1094,12 +1093,9 @@ namespace AudioSwitch
                 if (id == HotKeyWindow.Pull) Pull(); else ToggleSend();
             };
 
-            captureTimeout.Interval = 20000;
-            captureTimeout.Tick += delegate { EndCapture(); ni.ShowBalloonTip(1500, "Hotkey", "Capture timed out", ToolTipIcon.None); };
 
             LoadNetwork();
             UpdateUi();
-            if (Environment.GetCommandLineArgs().Length > 1 && Environment.GetCommandLineArgs()[1] == "--capture") StartCapture();
 
             timer.Interval = 1000;
             timer.Tick += delegate { Tick(); };
@@ -1415,7 +1411,7 @@ namespace AudioSwitch
             {
                 File.WriteAllText(Path.Combine(dir, "state.txt"),
                     "version=" + AppInfo.Version + " mode=" + Mode + " feed=" + (receiver != null && receiver.Feed ? "1" : "0") +
-                    " hotkey=" + hkName + (hk.Registered ? " ok" : " FAILED") + " pull=" + NameOf(HotKeyWindow.PullMod(hkMod), hkVk) +
+                    " hotkey=" + hkName + (hk.Registered ? " ok" : hotkeyPaused ? " paused" : " FAILED") + " pull=" + NameOf(HotKeyWindow.PullMod(hkMod), hkVk) +
                     " receiver=[" + ReceiverStatus + "] bytes=" + (receiver != null ? Interlocked.Read(ref receiver.Bytes) : 0) +
                     " peer-control=[" + peerState + "] endpoint-muted=" + (mutedDeviceId != null ? "yes" : "no") +
                     " rx-muted=" + rxMuted.Count +
@@ -1449,67 +1445,107 @@ namespace AudioSwitch
             catch { }
         }
 
-        void StartCapture()
+        // Set hotkey dialog: press the new combination in the box. The current hotkey is paused while the
+        // dialog is open, so pressing it here doesn't switch audio.
+        void SetHotkeyDialog()
         {
-            if (hookHandle != IntPtr.Zero) return;
-            hookProc = delegate(int nCode, IntPtr wParam, IntPtr lParam)
+            uint newMod = hkMod, newVk = hkVk;
+            hotkeyPaused = true;
+            hk.Unregister();
+            bool saved = false;
+            try
             {
-                int msg = (int)wParam;
-                if (nCode >= 0 && (msg == 0x100 || msg == 0x104))
+                using (var f = new Form
                 {
-                    uint vk = (uint)Marshal.ReadInt32(lParam);
-                    uint scan = (uint)Marshal.ReadInt32(lParam, 4);
-                    bool isMod = (vk >= 0x10 && vk <= 0x12) || (vk >= 0xA0 && vk <= 0xA5) || vk == 0x5B || vk == 0x5C;
-                    if (!isMod)
+                    Text = "Set hotkey",
+                    FormBorderStyle = FormBorderStyle.FixedDialog,
+                    MaximizeBox = false,
+                    MinimizeBox = false,
+                    StartPosition = FormStartPosition.CenterScreen,
+                    AutoSize = true,
+                    AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    Padding = new Padding(12),
+                    Font = new Font("Segoe UI", 9f),
+                    TopMost = true,
+                    ShowInTaskbar = true,
+                })
+                {
+                    var layout = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true };
+                    layout.Controls.Add(new Label
                     {
-                        uint mod = 0;
-                        if ((GetAsyncKeyState(0x12) & 0x8000) != 0) mod |= 1;
-                        if ((GetAsyncKeyState(0x11) & 0x8000) != 0) mod |= 2;
-                        if ((GetAsyncKeyState(0x10) & 0x8000) != 0) mod |= 4;
-                        if ((GetAsyncKeyState(0x5B) & 0x8000) != 0 || (GetAsyncKeyState(0x5C) & 0x8000) != 0) mod |= 8;
-                        lastCapture = "vk=0x" + vk.ToString("X") + " scan=0x" + scan.ToString("X") + " mod=" + mod;
-                        ApplyCapture(vk, mod);
-                        return (IntPtr)1;
-                    }
-                }
-                return CallNextHookEx(hookHandle, nCode, wParam, lParam);
-            };
-            hookHandle = SetWindowsHookEx(13, hookProc, GetModuleHandle(null), 0);
-            captureTimeout.Start();
-            ni.ShowBalloonTip(3000, "Set hotkey", "Press the key you want now (20 s). Shift plus it becomes pull.", ToolTipIcon.None);
-        }
+                        Text = "Click the box, then press the key or combination to use.\n" +
+                               "It sends this machine's audio to the other machine. Shift plus it pulls the other's audio here.",
+                        AutoSize = true,
+                    });
+                    var box = new TextBox
+                    {
+                        Width = 260,
+                        Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                        ReadOnly = true,
+                        BackColor = SystemColors.Window,
+                        TextAlign = HorizontalAlignment.Center,
+                        Text = NameOf(newMod, newVk),
+                        ShortcutsEnabled = false,
+                    };
+                    var pull = new Label { AutoSize = true, Text = "Pull: " + NameOf(HotKeyWindow.PullMod(newMod), newVk) };
+                    var note = new Label { AutoSize = true, ForeColor = SystemColors.GrayText, Text = "Keys F13 to F24 (often a remapped key) never clash with other apps." };
+                    layout.Controls.AddRange(new Control[] { box, pull, note });
 
-        void ApplyCapture(uint vk, uint mod)
-        {
-            Timer t = new Timer();
-            t.Interval = 10;
-            t.Tick += delegate
+                    box.PreviewKeyDown += delegate(object sender, PreviewKeyDownEventArgs e) { e.IsInputKey = true; };
+                    box.KeyDown += delegate(object sender, KeyEventArgs e)
+                    {
+                        e.Handled = true;
+                        e.SuppressKeyPress = true;
+                        var k = e.KeyCode;
+                        if (k == Keys.ControlKey || k == Keys.ShiftKey || k == Keys.Menu || k == Keys.LWin || k == Keys.RWin) return;
+                        newVk = (uint)k;
+                        newMod = (uint)((e.Alt ? 1 : 0) | (e.Control ? 2 : 0) | (e.Shift ? 4 : 0));
+                        box.Text = NameOf(newMod, newVk);
+                        pull.Text = "Pull: " + NameOf(HotKeyWindow.PullMod(newMod), newVk);
+                    };
+
+                    var buttons = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 8, 0, 0) };
+                    var save = new Button { Text = "Save", AutoSize = true };
+                    var reset = new Button { Text = "Reset to F13", AutoSize = true };
+                    var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+                    reset.Click += delegate
+                    {
+                        newMod = 0; newVk = (uint)Keys.F13;
+                        box.Text = NameOf(newMod, newVk);
+                        pull.Text = "Pull: " + NameOf(HotKeyWindow.PullMod(newMod), newVk);
+                    };
+                    save.Click += delegate
+                    {
+                        if (!hk.Rebind(newMod, newVk))
+                        {
+                            hk.Unregister();
+                            MessageBox.Show(f, NameOf(newMod, newVk) + " is already used by another program, or Windows reserves it. Pick another key.",
+                                "Set hotkey", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+                        hkMod = newMod; hkVk = newVk; hkName = NameOf(newMod, newVk);
+                        try { File.WriteAllText(CfgPath, newMod + "," + newVk); } catch { }
+                        Log("hotkey set to " + hkName);
+                        saved = true;
+                        f.DialogResult = DialogResult.OK;
+                    };
+                    buttons.Controls.AddRange(new Control[] { save, reset, cancel });
+                    layout.Controls.Add(buttons);
+                    f.Controls.Add(layout);
+                    f.CancelButton = cancel;
+                    f.Shown += delegate { box.Focus(); };
+                    f.ShowDialog();
+                }
+            }
+            finally
             {
-                t.Stop();
-                EndCapture();
-                if (vk == 0x1B && mod == 0) { ni.ShowBalloonTip(1500, "Hotkey", "Cancelled", ToolTipIcon.None); return; }
-                if (hk.Rebind(mod, vk))
-                {
-                    hkMod = mod; hkVk = vk; hkName = NameOf(mod, vk);
-                    try { File.WriteAllText(CfgPath, mod + "," + vk); } catch { }
-                    ni.ShowBalloonTip(2000, "Hotkey set", hkName + " (pull: " + NameOf(HotKeyWindow.PullMod(mod), vk) + ")", ToolTipIcon.None);
-                }
-                else
-                {
-                    hk.Rebind(hkMod, hkVk);
-                    ni.ShowBalloonTip(2500, "Hotkey failed", hkName + " unchanged. That key can't be registered.", ToolTipIcon.None);
-                }
+                if (!saved) hk.Rebind(hkMod, hkVk);
+                hotkeyPaused = false;
                 UpdateUi();
-            };
-            t.Start();
+            }
         }
 
-        void EndCapture()
-        {
-            captureTimeout.Stop();
-            if (hookHandle != IntPtr.Zero) { UnhookWindowsHookEx(hookHandle); hookHandle = IntPtr.Zero; }
-        }
-
+        bool hotkeyPaused;
         static Icon MakeIcon(Color c, string text)
         {
             var bmp = new Bitmap(32, 32);
@@ -1530,7 +1566,6 @@ namespace AudioSwitch
         void Quit()
         {
             timer.Stop();
-            EndCapture();
             if (sending)
             {
                 sending = false;

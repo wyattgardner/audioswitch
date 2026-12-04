@@ -8,6 +8,7 @@
 - **Installer pairing page.** Choose "keep this machine's current code", "this is the first machine: use this new code" (with a Copy button), or "the other machine already has AudioSwitch: enter its code". The new code is generated securely when the page opens.
 - **No firewall page.** The installer adds the local-subnet rules with a single UAC prompt, and only when they're missing or wrong. `/NoFirewall` skips it.
 - Left-click on the tray icon now opens the status window instead of sending. The hotkey, the menu and the window's button still send.
+- **Set hotkey dialog.** Preferences > Set hotkey... (and the status window) opens a window: press the new key or combination, see the matching pull key, then Save, Reset to F13 or Cancel. The current hotkey is paused while it's open. This replaces the 20-second capture prompt, and AudioSwitch no longer uses a low-level keyboard hook at all.
 
 ## [1.2.0] - 2026-12-04
 
