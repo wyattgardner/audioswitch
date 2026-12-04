@@ -1,3 +1,151 @@
+diff --git a/audioswitch.go b/audioswitch.go
+new file mode 100644
+index 0000000..644ef02
+--- /dev/null
++++ b/audioswitch.go
+@@ -0,0 +1,129 @@
++//go:build headless
++
++// AudioSwitch additions to the headless sender: optional encryption of the audio stream with a key
++// derived from a pairing code both machines share, and an /audioswitch/info endpoint.
++//
++// Encrypted frame: 0xA5 | 0x01 | IV (16) | AES-256-CTR ciphertext | HMAC-SHA256 tag (first 16 bytes)
++// The tag covers everything before it. Keys: HKDF-SHA256 over the normalized pairing code,
++// salt "audioswitch-v1", info "audio-enc" / "audio-mac".
++package main
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/json"
++	"net/http"
++	"os"
++	"strings"
++	"sync"
++	"time"
++)
++
++type switchSettings struct {
++	mu        sync.RWMutex
++	encrypt   bool
++	block     cipher.Block
++	macKey    []byte
++	keyLoaded bool
++}
++
++var settings switchSettings
++
++func normalizePairingCode(s string) string {
++	var b strings.Builder
++	for _, r := range strings.ToUpper(s) {
++		if (r >= 'A' && r <= 'Z') || (r >= '2' && r <= '7') {
++			b.WriteRune(r)
++		}
++	}
++	return b.String()
++}
++
++func hkdf32(ikm, salt, info []byte) []byte {
++	ext := hmac.New(sha256.New, salt)
++	ext.Write(ikm)
++	exp := hmac.New(sha256.New, ext.Sum(nil))
++	exp.Write(info)
++	exp.Write([]byte{1})
++	return exp.Sum(nil)
++}
++
++// loadSwitchSettings reads AudioSwitch's prefs.txt (encrypt=0 turns encryption off; default on)
++// and the pairing code file.
++func loadSwitchSettings(keyFile, prefsFile string) {
++	encrypt := true
++	if data, err := os.ReadFile(prefsFile); err == nil {
++		for _, line := range strings.Split(string(data), "\n") {
++			if strings.TrimSpace(line) == "encrypt=0" {
++				encrypt = false
++			}
++		}
++	}
++	var block cipher.Block
++	var macKey []byte
++	if data, err := os.ReadFile(keyFile); err == nil {
++		if code := normalizePairingCode(string(data)); len(code) >= 16 {
++			salt := []byte("audioswitch-v1")
++			block, _ = aes.NewCipher(hkdf32([]byte(code), salt, []byte("audio-enc")))
++			macKey = hkdf32([]byte(code), salt, []byte("audio-mac"))
++		}
++	}
++
++	settings.mu.Lock()
++	changed := settings.encrypt != encrypt || settings.keyLoaded != (block != nil)
++	settings.encrypt, settings.block, settings.macKey, settings.keyLoaded = encrypt, block, macKey, block != nil
++	settings.mu.Unlock()
++	if changed {
++		switch {
++		case !encrypt:
++			serverLogger.Infof("audio encryption: off")
++		case block == nil:
++			serverLogger.Errorf("audio encryption: on, but no pairing code in %s, so no audio is sent", keyFile)
++		default:
++			serverLogger.Infof("audio encryption: on")
++		}
++	}
++}
++
++func watchSwitchSettings(keyFile, prefsFile string) {
++	for {
++		loadSwitchSettings(keyFile, prefsFile)
++		time.Sleep(5 * time.Second)
++	}
++}
++
++func encryptFrame(b []byte) []byte {
++	settings.mu.RLock()
++	encrypt, block, macKey := settings.encrypt, settings.block, settings.macKey
++	settings.mu.RUnlock()
++	if !encrypt {
++		return b
++	}
++	if block == nil {
++		// Encryption is required but there's no key: send nothing rather than plain audio.
++		return []byte{}
++	}
++	out := make([]byte, 18+len(b)+16)
++	out[0], out[1] = 0xA5, 0x01
++	if _, err := rand.Read(out[2:18]); err != nil {
++		return []byte{}
++	}
++	cipher.NewCTR(block, out[2:18]).XORKeyStream(out[18:18+len(b)], b)
++	m := hmac.New(sha256.New, macKey)
++	m.Write(out[:18+len(b)])
++	copy(out[18+len(b):], m.Sum(nil)[:16])
++	return out
++}
++
++func registerSwitchRoutes(mux *http.ServeMux) {
++	mux.HandleFunc("/audioswitch/info", func(w http.ResponseWriter, r *http.Request) {
++		settings.mu.RLock()
++		info := map[string]any{"protocol": 1, "encrypted": settings.encrypt, "keyLoaded": settings.keyLoaded}
++		settings.mu.RUnlock()
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(info)
++	})
++}
+diff --git a/hooks.go b/hooks.go
+new file mode 100644
+index 0000000..b64f8c3
+--- /dev/null
++++ b/hooks.go
+@@ -0,0 +1,7 @@
++package main
++
++import "net/http"
++
++// Extension points for the AudioSwitch headless build. The GUI build keeps these no-ops.
++var transformFrame = func(b []byte) []byte { return b }
++var registerExtraRoutes = func(mux *http.ServeMux) {}
 diff --git a/main.go b/main.go
 index 8f33f81..432c178 100644
 --- a/main.go
@@ -10,10 +158,10 @@ index 8f33f81..432c178 100644
  import (
 diff --git a/main_headless.go b/main_headless.go
 new file mode 100644
-index 0000000..739a7bb
+index 0000000..82044ae
 --- /dev/null
 +++ b/main_headless.go
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,122 @@
 +//go:build headless
 +
 +// Headless sender: the same capture and server code as the GUI's Sender
@@ -82,6 +230,8 @@ index 0000000..739a7bb
 +func main() {
 +	_ = LoadConfig()
 +	port := flag.String("port", serverConfig.Port, "TCP port to listen on")
++	keyFile := flag.String("keyfile", "", "AudioSwitch pairing code file; enables audio encryption")
++	prefsFile := flag.String("prefsfile", "", "AudioSwitch prefs.txt (encrypt=0 turns encryption off)")
 +	flag.Parse()
 +
 +	// InitLogger puts relative paths under the app's config dir
@@ -98,6 +248,15 @@ index 0000000..739a7bb
 +		os.Exit(1)
 +	}
 +	go watchPlaybackDevice()
++
++	registerExtraRoutes = registerSwitchRoutes
++	if *keyFile != "" {
++		loadSwitchSettings(*keyFile, *prefsFile)
++		go watchSwitchSettings(*keyFile, *prefsFile)
++		transformFrame = encryptFrame
++	} else {
++		serverLogger.Infof("audio encryption: off (no -keyfile)")
++	}
 +
 +	// Nobody reads the GUI's stats channel here; drain it so the stats
 +	// goroutine never blocks.
@@ -125,6 +284,27 @@ index 0000000..739a7bb
 +	serverLogger.Errorf("headless sender stopped")
 +	os.Exit(1)
 +}
+diff --git a/server.go b/server.go
+index 70fb2df..1e5bf91 100644
+--- a/server.go
++++ b/server.go
+@@ -227,6 +227,7 @@ func startServing(ctx context.Context, listenPort string) {
+ 		doneServing = true
+ 	}()
+ 	mux := http.NewServeMux()
++	registerExtraRoutes(mux)
+ 	srv := &http.Server{
+ 		Addr:    ":" + listenPort,
+ 		Handler: mux,
+@@ -486,7 +487,7 @@ func startServing(ctx context.Context, listenPort string) {
+ 						return
+ 					}
+ 					cl.conn.SetWriteDeadline(time.Now().Add(pongWait))
+-					if err := cl.conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
++					if err := cl.conn.WriteMessage(websocket.BinaryMessage, transformFrame(data)); err != nil {
+ 						return
+ 					}
+ 					atomic.AddUint64(&cl.bytesSent, uint64(len(data)))
 diff --git a/wcatools/com.go b/wcatools/com.go
 index 4330847..476221c 100644
 --- a/wcatools/com.go

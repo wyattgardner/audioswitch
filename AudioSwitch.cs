@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -25,7 +26,11 @@ namespace AudioSwitch
         {
             bool quit = Environment.GetCommandLineArgs().Skip(1).Contains("--quit");
             bool created;
-            using (var m = new Mutex(true, "AudioSwitchTray", out created))
+            // One instance per install folder.
+            string dirId;
+            using (var sha = SHA256.Create())
+                dirId = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(AppDomain.CurrentDomain.BaseDirectory.ToLowerInvariant())), 0, 6).Replace("-", "");
+            using (var m = new Mutex(true, "AudioSwitchTray-" + dirId, out created))
             {
                 // --quit asks the running instance to exit cleanly (restoring any mutes); used by the installer.
                 if (!created) { if (quit) AskRunningToQuit(); return; }
@@ -45,7 +50,7 @@ namespace AudioSwitch
                 if (root.ContainsKey("controlPort")) port = Convert.ToInt32(root["controlPort"]);
             }
             catch { }
-            PeerLink.Ask("127.0.0.1", port, "QUIT");
+            PeerLink.Ask(SwitchCrypto.Load(AppDomain.CurrentDomain.BaseDirectory), "127.0.0.1", port, "QUIT");
         }
     }
 
@@ -98,14 +103,18 @@ namespace AudioSwitch
 
         readonly string host;
         readonly int port;
+        readonly Func<SwitchCrypto> crypto;
+        readonly Func<bool> requireEncryption;
         volatile bool stop;
         ClientWebSocket ws;
         readonly ManualResetEvent wake = new ManualResetEvent(false);
 
-        public Receiver(string host, int port)
+        public Receiver(string host, int port, Func<SwitchCrypto> crypto, Func<bool> requireEncryption)
         {
             this.host = host;
             this.port = port;
+            this.crypto = crypto;
+            this.requireEncryption = requireEncryption;
         }
 
         public bool Connected { get { return Status.StartsWith("connected"); } }
@@ -134,6 +143,30 @@ namespace AudioSwitch
                 {
                     Status = "connecting";
                     string baseHost = host + ":" + port;
+
+                    // An AudioSwitch sender says whether it encrypts. A plain Audio Over IP sender has no
+                    // such endpoint (404) and always sends unencrypted audio.
+                    bool encrypted = false;
+                    try
+                    {
+                        using (var wc = new WebClient())
+                        {
+                            var info = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(
+                                wc.DownloadString("http://" + baseHost + "/audioswitch/info"));
+                            encrypted = Convert.ToBoolean(info["encrypted"]);
+                        }
+                    }
+                    catch (WebException we)
+                    {
+                        var r404 = we.Response as HttpWebResponse;
+                        if (r404 == null || (int)r404.StatusCode != 404) throw;
+                    }
+                    SwitchCrypto keys = crypto();
+                    if (encrypted && keys == null)
+                        throw new StatusException("peer encrypts its audio, but this machine has no pairing code");
+                    if (!encrypted && requireEncryption())
+                        throw new StatusException("peer sends unencrypted audio: turn on Encrypt audio there, or off here");
+
                     string json;
                     using (var wc = new WebClient())
                         json = wc.DownloadString("http://" + baseHost + "/getAudioConfig?deviceID=default");
@@ -154,10 +187,11 @@ namespace AudioSwitch
                     using (var cts = new CancellationTokenSource(5000))
                         ws.ConnectAsync(new Uri("ws://" + baseHost + "/audio?deviceID=default"), cts.Token).Wait();
 
-                    Status = "connected " + rate + " Hz " + channels + " ch";
+                    Status = "connected " + rate + " Hz " + channels + " ch, " + (encrypted ? "encrypted" : "unencrypted");
                     int maxLag = fmt.AverageBytesPerSecond * 150 / 1000;
                     var rx = new byte[1 << 16];
                     var msg = new MemoryStream();
+                    int badFrames = 0;
 
                     while (!stop && ws.State == WebSocketState.Open)
                     {
@@ -171,6 +205,17 @@ namespace AudioSwitch
                         byte[] data = msg.ToArray();
                         msg.SetLength(0);
                         Interlocked.Add(ref Bytes, data.Length);
+                        if (data.Length == 0) continue;
+                        if (encrypted)
+                        {
+                            data = keys.Decrypt(data);
+                            if (data == null)
+                            {
+                                if (++badFrames >= 25) throw new StatusException("can't decrypt the peer's audio: the pairing codes don't match");
+                                continue;
+                            }
+                            badFrames = 0;
+                        }
 
                         if (!Feed)
                         {
@@ -187,6 +232,7 @@ namespace AudioSwitch
                 {
                     Exception inner = e;
                     while (inner.InnerException != null) inner = inner.InnerException;
+                    if (inner is StatusException) { Status = inner.Message; goto retry; }
                     var http = inner as WebException;
                     var resp = http != null ? http.Response as HttpWebResponse : null;
                     if (resp != null && (int)resp.StatusCode == 500)
@@ -201,18 +247,176 @@ namespace AudioSwitch
                     if (w != null) { try { w.Abort(); w.Dispose(); } catch { } }
                     if (output != null) { try { output.Stop(); output.Dispose(); } catch { } }
                 }
+            retry:
                 if (!stop) wake.WaitOne(3000);
             }
         }
     }
 
-    // One-line text protocol between the two AudioSwitch instances on TCP controlPort:
+    // A status message for the tray and state.txt rather than an "offline" error.
+    class StatusException : Exception
+    {
+        public StatusException(string message) : base(message) { }
+    }
+
+    // Keys derived from the pairing code both machines share (local\key.txt): AES-256-CTR plus an HMAC-SHA256
+    // tag for audio frames (must match sender/audioswitch.go), and HMAC-SHA256 for control messages.
+    class SwitchCrypto
+    {
+        readonly byte[] macKey, ctlKey;
+        readonly ICryptoTransform ecb;
+        readonly Dictionary<string, long> seenNonces = new Dictionary<string, long>();
+        public readonly string Code;
+
+        SwitchCrypto(string code)
+        {
+            Code = code;
+            var ikm = Encoding.ASCII.GetBytes(code);
+            var salt = Encoding.ASCII.GetBytes("audioswitch-v1");
+            var aes = new AesCryptoServiceProvider { Key = Hkdf32(ikm, salt, "audio-enc"), Mode = CipherMode.ECB, Padding = PaddingMode.None };
+            ecb = aes.CreateEncryptor();
+            macKey = Hkdf32(ikm, salt, "audio-mac");
+            ctlKey = Hkdf32(ikm, salt, "control");
+        }
+
+        public static string Normalize(string s)
+        {
+            var sb = new StringBuilder();
+            foreach (char ch in s.ToUpperInvariant())
+                if ((ch >= 'A' && ch <= 'Z') || (ch >= '2' && ch <= '7')) sb.Append(ch);
+            return sb.ToString();
+        }
+
+        public static string Grouped(string code)
+        {
+            var parts = new List<string>();
+            for (int i = 0; i < code.Length; i += 4) parts.Add(code.Substring(i, Math.Min(4, code.Length - i)));
+            return string.Join("-", parts.ToArray());
+        }
+
+        public static SwitchCrypto Load(string dir)
+        {
+            try
+            {
+                string code = Normalize(File.ReadAllText(Path.Combine(dir, "local", "key.txt")));
+                return code.Length >= 16 ? new SwitchCrypto(code) : null;
+            }
+            catch { return null; }
+        }
+
+        static byte[] Hkdf32(byte[] ikm, byte[] salt, string info)
+        {
+            byte[] prk;
+            using (var h = new HMACSHA256(salt)) prk = h.ComputeHash(ikm);
+            var inf = Encoding.ASCII.GetBytes(info);
+            var buf = new byte[inf.Length + 1];
+            Buffer.BlockCopy(inf, 0, buf, 0, inf.Length);
+            buf[inf.Length] = 1;
+            using (var h = new HMACSHA256(prk)) return h.ComputeHash(buf);
+        }
+
+        static bool SameTag(byte[] a, int aOff, byte[] b, int bOff, int n)
+        {
+            int d = 0;
+            for (int i = 0; i < n; i++) d |= a[aOff + i] ^ b[bOff + i];
+            return d == 0;
+        }
+
+        // Frame: 0xA5 | 0x01 | IV (16) | ciphertext | tag (16). Returns the plaintext, or null if it doesn't verify.
+        public byte[] Decrypt(byte[] f)
+        {
+            if (f.Length < 34 || f[0] != 0xA5 || f[1] != 1) return null;
+            int n = f.Length - 34;
+            byte[] tag;
+            using (var h = new HMACSHA256(macKey)) tag = h.ComputeHash(f, 0, 18 + n);
+            if (!SameTag(tag, 0, f, 18 + n, 16)) return null;
+
+            // CTR: keystream = AES-ECB of the counter blocks, counter = IV as a 128-bit big-endian number.
+            int blocks = (n + 15) / 16;
+            var ctr = new byte[blocks * 16];
+            var iv = new byte[16];
+            Buffer.BlockCopy(f, 2, iv, 0, 16);
+            for (int b = 0; b < blocks; b++)
+            {
+                Buffer.BlockCopy(iv, 0, ctr, b * 16, 16);
+                for (int i = 15; i >= 0; i--) if (++iv[i] != 0) break;
+            }
+            var ks = new byte[ctr.Length];
+            ecb.TransformBlock(ctr, 0, ctr.Length, ks, 0);
+            var p = new byte[n];
+            for (int i = 0; i < n; i++) p[i] = (byte)(f[18 + i] ^ ks[i]);
+            return p;
+        }
+
+        string Mac(string s)
+        {
+            using (var h = new HMACSHA256(ctlKey))
+                return BitConverter.ToString(h.ComputeHash(Encoding.ASCII.GetBytes(s)), 0, 16).Replace("-", "").ToLowerInvariant();
+        }
+
+        static bool SameText(string a, string b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int d = 0;
+            for (int i = 0; i < a.Length; i++) d |= a[i] ^ b[i];
+            return d == 0;
+        }
+
+        static long NowMs() { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); }
+
+        // Signed line: command|unix-ms|nonce|mac
+        public string Sign(string cmd, out string nonce)
+        {
+            var r = new byte[8];
+            using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(r);
+            nonce = BitConverter.ToString(r).Replace("-", "").ToLowerInvariant();
+            string body = cmd + "|" + NowMs() + "|" + nonce;
+            return body + "|" + Mac(body);
+        }
+
+        // Returns the command if the line is signed with our key, fresh (2 min) and not a replay; otherwise null.
+        public string Verify(string line, out string nonce)
+        {
+            nonce = null;
+            if (line == null) return null;
+            var p = line.Split('|');
+            long ts;
+            if (p.Length != 4 || !long.TryParse(p[1], out ts)) return null;
+            if (!SameText(Mac(p[0] + "|" + p[1] + "|" + p[2]), p[3])) return null;
+            long now = NowMs();
+            if (Math.Abs(now - ts) > 120000) return null;
+            lock (seenNonces)
+            {
+                foreach (var old in seenNonces.Where(kv => now - kv.Value > 300000).Select(kv => kv.Key).ToList()) seenNonces.Remove(old);
+                if (seenNonces.ContainsKey(p[2])) return null;
+                seenNonces[p[2]] = now;
+            }
+            nonce = p[2];
+            return p[0];
+        }
+
+        public string SignReply(string reply, string nonce) { return reply + "|" + Mac("R|" + reply + "|" + nonce); }
+
+        public string VerifyReply(string line, string nonce)
+        {
+            if (line == null) return null;
+            int bar = line.LastIndexOf('|');
+            if (bar < 0) return null;
+            string reply = line.Substring(0, bar);
+            return SameText(Mac("R|" + reply + "|" + nonce), line.Substring(bar + 1)) ? reply : null;
+        }
+    }
+
+    // Line protocol between the two AudioSwitch instances on TCP controlPort, every line and reply signed
+    // with the pairing code (see SwitchCrypto.Sign):
     //   SENDING 1|0  the peer started or stopped sending its audio to us. Replies "OK receiver=connected|offline".
     //   TOGGLE       the peer asks us to toggle sending our audio to it (pull). Replies "OK".
+    //   QUIT         from this machine only: exit cleanly (used by the installer).
     static class PeerLink
     {
-        public static string Ask(string host, int port, string line)
+        public static string Ask(SwitchCrypto crypto, string host, int port, string cmd)
         {
+            if (crypto == null) return null;
             try
             {
                 using (var c = new TcpClient())
@@ -222,9 +426,10 @@ namespace AudioSwitch
                     c.EndConnect(ar);
                     var s = c.GetStream();
                     s.ReadTimeout = 2000;
-                    var b = Encoding.ASCII.GetBytes(line + "\n");
+                    string nonce;
+                    var b = Encoding.ASCII.GetBytes(crypto.Sign(cmd, out nonce) + "\n");
                     s.Write(b, 0, b.Length);
-                    return new StreamReader(s, Encoding.ASCII).ReadLine();
+                    return crypto.VerifyReply(new StreamReader(s, Encoding.ASCII).ReadLine(), nonce);
                 }
             }
             catch { return null; }
@@ -273,6 +478,9 @@ namespace AudioSwitch
 
         // Off by default; toggled under Preferences in the tray menu and saved per machine.
         bool notifications;
+        // On by default. The sender reads the same prefs.txt, so this covers both directions on this machine.
+        volatile bool encryptAudio = true;
+        SwitchCrypto crypto;
 
         void LoadPrefs()
         {
@@ -280,14 +488,22 @@ namespace AudioSwitch
             {
                 if (!File.Exists(PrefsPath)) return;
                 foreach (var line in File.ReadAllLines(PrefsPath))
+                {
                     if (line.Trim() == "notifications=1") notifications = true;
+                    if (line.Trim() == "encrypt=0") encryptAudio = false;
+                }
             }
             catch { }
         }
 
         void SavePrefs()
         {
-            try { File.WriteAllText(PrefsPath, "notifications=" + (notifications ? "1" : "0") + Environment.NewLine); } catch { }
+            try
+            {
+                File.WriteAllText(PrefsPath, "notifications=" + (notifications ? "1" : "0") + Environment.NewLine +
+                                             "encrypt=" + (encryptAudio ? "1" : "0") + Environment.NewLine);
+            }
+            catch { }
         }
 
         // ---- receive-side muting ----
@@ -386,6 +602,21 @@ namespace AudioSwitch
             else RestoreOthers(sending ? "we started sending" : "left receive mode");
         }
 
+        void ShowPairingCode()
+        {
+            if (crypto == null)
+            {
+                MessageBox.Show("This machine has no pairing code. Reinstall AudioSwitch and enter the code from the other machine.",
+                    "AudioSwitch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string code = SwitchCrypto.Grouped(crypto.Code);
+            try { Clipboard.SetText(code); } catch { }
+            MessageBox.Show("Pairing code (copied to the clipboard):\n\n" + code +
+                "\n\nBoth machines need the same code. Enter it when installing AudioSwitch on the other machine.",
+                "AudioSwitch", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
         void Notify(int ms, string title, string text, ToolTipIcon icon)
         {
             Log("notice: " + text);
@@ -425,6 +656,7 @@ namespace AudioSwitch
 
             RestoreEndpointAfterCrash();
             RestoreRxAfterCrash();
+            crypto = SwitchCrypto.Load(dir);
             LoadHotkey();
             LoadPrefs();
 
@@ -437,6 +669,15 @@ namespace AudioSwitch
             var notifyItem = new ToolStripMenuItem("Show notifications") { CheckOnClick = true, Checked = notifications };
             notifyItem.CheckedChanged += delegate { notifications = notifyItem.Checked; SavePrefs(); };
             prefs.DropDownItems.Add(notifyItem);
+            var encryptItem = new ToolStripMenuItem("Encrypt audio (set the same on both machines)") { CheckOnClick = true, Checked = encryptAudio };
+            encryptItem.CheckedChanged += delegate
+            {
+                encryptAudio = encryptItem.Checked;
+                SavePrefs();
+                Log("preference: encrypt audio " + (encryptAudio ? "on" : "off"));
+            };
+            prefs.DropDownItems.Add(encryptItem);
+            prefs.DropDownItems.Add("Show pairing code...", null, delegate { ShowPairingCode(); });
             prefs.DropDownItems.Add("Set hotkey...", null, delegate { StartCapture(); });
             menu.Items.Add(prefs);
             menu.Items.Add("Exit", null, delegate { Quit(); });
@@ -479,11 +720,12 @@ namespace AudioSwitch
                 if (root.ContainsKey("controlPort")) controlPort = Convert.ToInt32(root["controlPort"]);
                 ResolvePeer();
 
-                receiver = new Receiver(peerHost, port);
+                receiver = new Receiver(peerHost, port, () => crypto, () => encryptAudio);
                 receiver.Feed = false;
                 receiver.Start();
                 StartControlServer();
-                Log("started " + AppInfo.Version + ": peer " + peerHost + ":" + port + " control " + peerControlPort + ", listening on " + controlPort + ", feed OFF, mode LOCAL");
+                if (crypto == null) Log("WARNING: no pairing code (local\\key.txt): control messages are refused until there is one");
+                Log("started " + AppInfo.Version + " (encrypt " + (encryptAudio ? "on" : "off") + "): peer " + peerHost + ":" + port + " control " + peerControlPort + ", listening on " + controlPort + ", feed OFF, mode LOCAL");
             }
             catch (Exception e)
             {
@@ -532,7 +774,16 @@ namespace AudioSwitch
             }
             var s = c.GetStream();
             s.ReadTimeout = 2000;
-            string line = new StreamReader(s, Encoding.ASCII).ReadLine();
+            string raw = new StreamReader(s, Encoding.ASCII).ReadLine();
+            string nonce = null;
+            string line = crypto != null ? crypto.Verify(raw, out nonce) : null;
+            if (line == null)
+            {
+                Log("control: rejected a message from " + remote + (crypto == null ? " (no pairing code here)" : " (bad signature, stale or replayed)"));
+                var no = Encoding.ASCII.GetBytes("ERR auth\n");
+                s.Write(no, 0, no.Length);
+                return;
+            }
             Interlocked.Exchange(ref lastPeerMsgTicks, DateTime.UtcNow.Ticks);
             string reply = "ERR";
             if (line == "SENDING 1")
@@ -567,7 +818,7 @@ namespace AudioSwitch
                 reply = "OK";
             }
             if (line != "SENDING 0" || reply != "OK") Log("control in: '" + line + "' from " + remote + " -> " + reply);
-            var b = Encoding.ASCII.GetBytes(reply + "\n");
+            var b = Encoding.ASCII.GetBytes(crypto.SignReply(reply, nonce) + "\n");
             s.Write(b, 0, b.Length);
         }
 
@@ -578,19 +829,19 @@ namespace AudioSwitch
             if (sending) { GoLocal(true, null); return; }
             if (receiver == null) { Notify(3000, "AudioSwitch", configError, ToolTipIcon.Warning); return; }
 
-            string reply = PeerLink.Ask(peerHost, peerControlPort, "SENDING 1");
+            string reply = PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 1");
             Log("control out: 'SENDING 1' -> " + (reply ?? "no answer"));
             if (reply == null || !reply.StartsWith("OK"))
             {
                 peerState = "unreachable";
                 // The peer may have acted on it even if the answer got lost, so take it back.
-                ThreadPool.QueueUserWorkItem(delegate { PeerLink.Ask(peerHost, peerControlPort, "SENDING 0"); });
+                ThreadPool.QueueUserWorkItem(delegate { PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 0"); });
                 Notify(3000, "AudioSwitch", "Peer AudioSwitch isn't answering. Your audio stays here.", ToolTipIcon.Warning);
                 return;
             }
             if (!reply.Contains("receiver=connected"))
             {
-                PeerLink.Ask(peerHost, peerControlPort, "SENDING 0");
+                PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 0");
                 peerState = "reachable, not receiving";
                 Notify(3000, "AudioSwitch", "Peer isn't connected to your sender. Your audio stays here.", ToolTipIcon.Warning);
                 return;
@@ -613,7 +864,7 @@ namespace AudioSwitch
             if (was) Log("mode LOCAL (" + (why ?? "toggled back") + ")");
             MuteEndpoint(false);
             if (notifyPeer && peerHost != null)
-                ThreadPool.QueueUserWorkItem(delegate { PeerLink.Ask(peerHost, peerControlPort, "SENDING 0"); });
+                ThreadPool.QueueUserWorkItem(delegate { PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 0"); });
             if (was) Notify(1500, "Audio", why ?? "Playing your audio here", ToolTipIcon.None);
             UpdateUi();
         }
@@ -622,7 +873,7 @@ namespace AudioSwitch
         {
             if (peerHost == null) return;
             if (sending) GoLocal(true, null);
-            string reply = PeerLink.Ask(peerHost, peerControlPort, "TOGGLE");
+            string reply = PeerLink.Ask(crypto, peerHost, peerControlPort,"TOGGLE");
             Log("control out: 'TOGGLE' -> " + (reply ?? "no answer"));
             Notify(2000, "Audio", reply == null ? "Peer AudioSwitch isn't answering" : "Asked the peer to toggle sending", ToolTipIcon.None);
         }
@@ -674,7 +925,7 @@ namespace AudioSwitch
                 bool s = sending;
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    string reply = PeerLink.Ask(peerHost, peerControlPort, s ? "SENDING 1" : "SENDING 0");
+                    string reply = PeerLink.Ask(crypto, peerHost, peerControlPort,s ? "SENDING 1" : "SENDING 0");
                     bool lost = reply == null || (s && !reply.Contains("receiver=connected"));
                     peerState = reply == null ? "unreachable" : (lost ? "not receiving" : "ok");
                     if (s && lost && ++peerMisses >= 3)
@@ -722,6 +973,7 @@ namespace AudioSwitch
                     " receiver=[" + ReceiverStatus + "] bytes=" + (receiver != null ? Interlocked.Read(ref receiver.Bytes) : 0) +
                     " peer-control=[" + peerState + "] endpoint-muted=" + (mutedDeviceId != null ? "yes" : "no") +
                     " rx-muted=" + rxMuted.Count +
+                    " encrypt=" + (encryptAudio ? "on" : "off") + " pairing-code=" + (crypto != null ? "set" : "MISSING") +
                     " time=" + DateTime.Now.ToString("s"));
             }
             catch { }
@@ -836,7 +1088,7 @@ namespace AudioSwitch
             {
                 sending = false;
                 MuteEndpoint(false);
-                if (peerHost != null) PeerLink.Ask(peerHost, peerControlPort, "SENDING 0");
+                if (peerHost != null) PeerLink.Ask(crypto, peerHost, peerControlPort,"SENDING 0");
             }
             if (receiver != null) { receiver.Feed = false; receiver.Stop(); }
             RestoreOthers("exit");

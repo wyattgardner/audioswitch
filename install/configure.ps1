@@ -1,7 +1,7 @@
 # Configures an installed AudioSwitch. Used by the installer and by setup.ps1 (source builds).
 # Layout under -InstallDir: AudioSwitch.exe, NAudio.dll, sender\AudioOverIP-headless.exe, local\network.json.
 #
-#   configure.ps1 -PeerHost 192.0.2.20 [-Hotkey F13] [-Firewall]   write config, register logon tasks, start both
+#   configure.ps1 -PeerHost 192.0.2.20 [-Hotkey F13] [-PairingCode X] [-Firewall]   write config, register logon tasks, start both
 #   configure.ps1                                                   same, reusing the existing local\network.json
 #   configure.ps1 -Stop                                             stop both cleanly and remove the tasks (before an upgrade)
 #   configure.ps1 -Uninstall                                        -Stop, plus remove the firewall rules
@@ -12,6 +12,9 @@ param(
     [int]$ControlPort = 8091,
     # Push hotkey for this machine, e.g. F13 or Ctrl+Alt+F9. Shift plus it becomes pull.
     [string]$Hotkey,
+    # Shared secret for audio encryption and signed control messages. Leave out on the first machine to
+    # generate one, then pass the same code on the other machine.
+    [string]$PairingCode,
     [switch]$Firewall,
     [switch]$Stop,
     [switch]$Uninstall
@@ -99,6 +102,28 @@ if ($PeerHost) {
 elseif (-not (Test-Path $config)) { throw 'No peer configured. Pass -PeerHost <the other machine''s IP or name>.' }
 $cfg = Get-Content $config -Raw | ConvertFrom-Json
 
+# ---- pairing code ----
+$keyFile = Join-Path $localDir 'key.txt'
+$prefsFile = Join-Path $InstallDir 'prefs.txt'
+function Get-NormalizedCode($s) { (($s.ToUpperInvariant().ToCharArray() | Where-Object { $_ -match '[A-Z2-7]' }) -join '') }
+if ($PairingCode) {
+    $code = Get-NormalizedCode $PairingCode
+    if ($code.Length -lt 16) { throw 'That pairing code is too short. Copy it exactly from the other machine (tray > Preferences > Show pairing code).' }
+    Set-Content $keyFile $code -Encoding ASCII
+    Say 'Pairing code: set from the one entered'
+}
+elseif (-not (Test-Path $keyFile)) {
+    $bytes = New-Object byte[] 20
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+    $bits = ($bytes | ForEach-Object { [Convert]::ToString($_, 2).PadLeft(8, '0') }) -join ''
+    $code = -join (0..($bits.Length / 5 - 1) | ForEach-Object { $alphabet[[Convert]::ToInt32($bits.Substring($_ * 5, 5), 2)] })
+    Set-Content $keyFile $code -Encoding ASCII
+    Say 'Pairing code: generated a new one (tray > Preferences > Show pairing code)'
+}
+# Only this user may read the key.
+& icacls $keyFile /inheritance:r /grant:r "$($env:USERNAME):(F)" | Out-Null
+
 if ($Hotkey) {
     Add-Type -AssemblyName System.Windows.Forms
     $mod = 0; $key = $null
@@ -136,6 +161,6 @@ if ($Firewall) {
 }
 
 Stop-AudioSwitch
-Register-LogonTask $senderTask $senderExe "-port $($cfg.peer.port)"
+Register-LogonTask $senderTask $senderExe "-port $($cfg.peer.port) -keyfile `"$keyFile`" -prefsfile `"$prefsFile`""
 Register-LogonTask $switchTask $switchExe $null
 Say "Configured. AudioSwitch state: $InstallDir\state.txt"

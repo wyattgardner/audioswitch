@@ -28,6 +28,7 @@ With one keyboard on a KVM, the key goes to whichever machine the KVM has select
 - Only one machine sends at a time. If the other one starts sending, this one goes back to playing locally. Two senders would loop each other's audio back and forth.
 - Sending only starts if the other AudioSwitch answers and is connected to this machine's sender. Otherwise you get a balloon and the audio stays put. If the other machine disappears while you're sending, this machine goes back to local after about 15 seconds.
 - Tray icon: blue **LO** (playing locally), orange **TX** (sending), green **RX** (playing the other machine's audio). Left-click = F13. Right-click has the same actions, **Preferences** and **Exit**.
+- **Preferences > Encrypt audio** (on by default; set it the same on both machines) and **Preferences > Show pairing code...**, which shows the code and copies it to the clipboard.
 - **Preferences > Show notifications** turns Windows notifications for switches and errors on or off. It's off by default and saved per machine in `prefs.txt`. **Preferences > Set hotkey...** binds any key (Shift plus that key becomes pull). Its own prompts always show.
 - Exit, or a crash followed by restart, unmutes anything AudioSwitch muted.
 
@@ -36,12 +37,13 @@ With one keyboard on a KVM, the key goes to whichever machine the KVM has select
 1. Download `AudioSwitch-Setup-x.y.z.exe` from the [latest release](https://github.com/wyattgardner/audioswitch/releases/latest). If you like, compare its hash with the SHA-256 that GitHub shows next to the download:
 
    ```powershell
-   (Get-FileHash .\AudioSwitch-Setup-1.0.0.exe -Algorithm SHA256).Hash
+   (Get-FileHash .\AudioSwitch-Setup-1.1.0.exe -Algorithm SHA256).Hash
    ```
 
 2. Run it on **both** machines. It installs per-user, with no admin rights needed. It asks for:
    - **The other machine's IP address or name.** Give both machines DHCP reservations so the address doesn't change.
    - **This machine's hotkey.** Default F13. Shift plus the key becomes pull. Use something like `Ctrl+Alt+F9` if the keyboard has no F13.
+   - **Pairing code.** Leave it blank on the first machine, and the installer generates one and shows it at the end. On the second machine, enter that code. Both machines must have the same code. It encrypts the audio and signs every switching command. You can show it again any time from the tray icon: Preferences > Show pairing code. On an upgrade, leave it blank to keep the current code.
    - **Windows Firewall:** whether to allow the other machine in on TCP 8080 and 8091. The rules are scoped to the other machine's address. This step asks for admin once. Untick it if the firewall is managed elsewhere.
 
 That's it. Both programs start right away and at every sign-in, and the tray icon shows blue **LO**. The exe isn't signed yet, so Windows SmartScreen may warn on first run ("More info", then "Run anyway").
@@ -60,7 +62,7 @@ What the installer does:
 **Silent install**, for scripts or other admins:
 
 ```powershell
-.\AudioSwitch-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /PeerHost=192.0.2.20 /Hotkey=F13 [/NoFirewall]
+.\AudioSwitch-Setup-1.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /PeerHost=192.0.2.20 /Hotkey=F13 [/PairingCode=XXXX-XXXX-...] [/NoFirewall]
 ```
 
 On an upgrade, `/PeerHost` and `/Hotkey` can be left out, and the previous answers are reused.
@@ -90,7 +92,11 @@ To build the installer itself, you also need [Inno Setup 6](https://jrsoftware.o
 | --- | --- |
 | `receiver=[offline: ... actively refused]` | The other machine's sender isn't running, or its firewall blocks 8080 |
 | `receiver=[sender error 500 ...]` | The other machine has no active playback device |
-| `peer-control=[unreachable]` | The other AudioSwitch isn't running, or its firewall blocks 8091 |
+| `peer-control=[unreachable]` | The other AudioSwitch isn't running, its firewall blocks 8091, the pairing codes differ, or the clocks are more than 2 minutes apart |
+| `receiver=[can't decrypt ... pairing codes don't match]` | The machines have different pairing codes. Reinstall one with the other's code. |
+| `receiver=[peer sends unencrypted audio ...]` | Encrypt audio is off on the other machine and on here. Set both the same. |
+| `pairing-code=MISSING` | No `local\key.txt`. Rerun the installer and enter the other machine's code. |
+| `receiver=[offline: ... forbidden by its access permissions ...]` | Something on this PC blocks LAN traffic, often a VPN such as Mullvad with local network sharing off |
 | Connected but silent | The sending machine plays to a device other than its default, or nothing is playing |
 
 ## Managed machines and EDR
@@ -103,7 +109,8 @@ What to tell IT about each file:
   - Per-user tray app started by a logon task, with no admin rights and no service.
   - Registers one global hotkey (default F13, plus Shift+F13) through `RegisterHotKey`. A low-level keyboard hook runs only while the user picks a new hotkey in the menu, for up to 20 s.
   - Connects to the other machine's sender on TCP 8080 (HTTP plus websocket) and plays that audio with NAudio/WASAPI.
-  - Listens on TCP 8091 for one-line commands (`SENDING 1|0`, `TOGGLE`) and rejects any connection that isn't from the configured peer address. It also connects to the peer's 8091.
+  - Listens on TCP 8091 for one-line commands (`SENDING 1|0`, `TOGGLE`, and `QUIT` from this machine only). It rejects any connection that isn't from the configured peer address, and any line that isn't signed with the pairing code (HMAC-SHA256 with a timestamp and a one-time nonce). It also connects to the peer's 8091.
+  - Decrypts the peer's audio (AES-256-CTR plus HMAC-SHA256, keys derived from the pairing code in `local\key.txt`, which only the user's account can read).
   - While sending: mutes this machine's default output endpoint. While receiving: mutes other apps' audio sessions on the default output, and restores them afterwards.
   - Writes only beside itself in `%USERPROFILE%\Tools\AudioSwitch`: state, event log, preferences and hotkey files.
 - **AudioOverIP-headless.exe** (built from upstream Audio Over IP v0.9.0.1 plus `sender/headless.patch`, Go)
@@ -133,7 +140,7 @@ Third-party components and their licenses are listed in [THIRD_PARTY_NOTICES.md]
 ## Notes
 
 - Windows only. Tested on Windows 11.
-- The stream and the control channel aren't encrypted or authenticated beyond "comes from the configured peer address". Keep it on a trusted LAN.
+- **Security:** the audio stream is encrypted and authenticated, AES-256-CTR plus HMAC-SHA256, by default. Switching commands are always signed with the pairing code, and both are bound to the configured peer address. **Preferences > Encrypt audio** can turn stream encryption off, for example to use a plain Audio Over IP client. It has to match on both machines: a machine that requires encryption refuses an unencrypted stream, and says so in the tray tooltip and `state.txt`. Encryption costs microseconds per audio frame, so it adds no audible latency. The `/getAudioConfig` and `/audioswitch/info` endpoints stay readable on the LAN, but they only reveal the audio format.
 - Received audio plays on the receiving machine's default output device as it was when the connection started.
 - Quitting from the tray lasts until the watchdog restarts it, within a minute. To stop it for good, disable the scheduled tasks or uninstall.
 - The tray menu's first line shows the installed version, and `state.txt` starts with `version=`.

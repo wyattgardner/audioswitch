@@ -8,6 +8,7 @@ param(
     [int]$Port = 8080,
     [int]$ControlPort = 8091,
     [string]$Hotkey,
+    [string]$PairingCode,
     [string]$InstallDir = (Join-Path $env:USERPROFILE 'Tools\AudioSwitch'),
     [switch]$SkipFirewall
 )
@@ -31,4 +32,5 @@ Copy-Item (Join-Path $senderBuild '*') (Join-Path $InstallDir 'sender') -Force
 $configureArgs = @{ InstallDir = $InstallDir; Port = $Port; ControlPort = $ControlPort; Firewall = (-not $SkipFirewall) }
 if ($PeerHost) { $configureArgs.PeerHost = $PeerHost }
 if ($Hotkey) { $configureArgs.Hotkey = $Hotkey }
+if ($PairingCode) { $configureArgs.PairingCode = $PairingCode }
 & (Join-Path $InstallDir 'configure.ps1') @configureArgs

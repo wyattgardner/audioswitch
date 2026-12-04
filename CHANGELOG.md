@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.1.0] - 2026-12-04
+
+- **Encrypted audio, on by default.** Each audio frame is encrypted with AES-256-CTR and authenticated with HMAC-SHA256, using keys derived from a pairing code both machines share. Preferences > Encrypt audio turns it off. Set it the same on both machines. A machine that requires encryption refuses an unencrypted stream instead of playing it. The overhead is microseconds per frame.
+- **Signed switching commands.** Every message on the control port (8091) is signed with the pairing code, carries a timestamp and a one-time nonce, and replies are signed too. Unsigned, wrong-key, stale or replayed messages are rejected and logged.
+- **Pairing code.** The installer generates one on the first machine and shows it, and you enter it on the second (or pass `/PairingCode=`). It's stored in `local\key.txt`, readable only by your account. Preferences > Show pairing code shows it again and copies it.
+- Clearer receiver status for a mismatched code, an unencrypted peer, a missing code, and LAN traffic blocked on this PC (for example by a VPN).
+- One AudioSwitch instance per install folder (was one per user).
+- Upgrading from 1.0.0: install 1.1.0 on both machines. On the first, leave the pairing code blank. On the second, enter the code the first one shows. 1.0.0 and 1.1.0 can't talk to each other.
+
 ## [1.0.0] - 2026-11-24
 
 First release.
