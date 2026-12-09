@@ -363,7 +363,22 @@ namespace AudioSwitch
             public double DepthSum, DepthMax; public int DepthN;
             public int ProbesSent, ProbesLost, ProbesOk; public double RttSum, RttMax;
             public int CtlAsks, CtlMisses; public double CtlSum, CtlMax;
+            // Audio lost inside the senders this minute (-1: unknown, sender older than 1.3.1 or unreachable).
+            public long OwnGaps = -1, OwnDrops = -1, PeerGaps = -1, PeerDrops = -1;
         }
+
+        // Cumulative loss counters a sender reports on /audioswitch/info (sender 1.3.1+).
+        class SenderCounters
+        {
+            public long Gaps = -1, Drops = -1, GapsAtRoll = -1, DropsAtRoll = -1;
+            public static long Delta(long now, long before)
+            {
+                if (now < 0) return -1;
+                if (before < 0) return 0;
+                return now >= before ? now - before : now;   // lower than before: the sender restarted
+            }
+        }
+        readonly SenderCounters own = new SenderCounters(), peer = new SenderCounters();
 
         readonly object l = new object();
         Window minute = new Window(), lastMinute, total = new Window();
@@ -430,6 +445,28 @@ namespace AudioSwitch
             log("health: stream dropped: " + why);
         }
 
+        // Latest cumulative counters from a sender; gaps < 0 means it didn't report them.
+        public void Sender(bool isPeer, long gaps, long drops)
+        {
+            long newGaps, newDrops;
+            lock (l)
+            {
+                var c = isPeer ? peer : own;
+                newGaps = c.Gaps >= 0 && gaps >= 0 ? SenderCounters.Delta(gaps, c.Gaps) : 0;
+                newDrops = c.Drops >= 0 && drops >= 0 ? SenderCounters.Delta(drops, c.Drops) : 0;
+                if (gaps >= 0 && c.GapsAtRoll < 0) { c.GapsAtRoll = gaps; c.DropsAtRoll = drops; }
+                c.Gaps = gaps;
+                c.Drops = drops;
+            }
+            if (newGaps > 0 || newDrops > 0)
+            {
+                string who = isPeer ? "the other machine's sender" : "this machine's sender";
+                string what = who + ": " + newGaps + " capture gap" + (newGaps == 1 ? "" : "s") + ", " + newDrops + " dropped frame" + (newDrops == 1 ? "" : "s");
+                Problem(what);
+                log("health: " + what);
+            }
+        }
+
         public void ProbeSent() { Both(w => w.ProbesSent++); }
 
         public void ProbeReply(double rttMs)
@@ -465,6 +502,13 @@ namespace AudioSwitch
         {
             lock (l)
             {
+                foreach (var c in new[] { own, peer })
+                {
+                    long g = SenderCounters.Delta(c.Gaps, c.GapsAtRoll), d = SenderCounters.Delta(c.Drops, c.DropsAtRoll);
+                    if (c == own) { minute.OwnGaps = g; minute.OwnDrops = d; } else { minute.PeerGaps = g; minute.PeerDrops = d; }
+                    c.GapsAtRoll = c.Gaps;
+                    c.DropsAtRoll = c.Drops;
+                }
                 lastMinute = minute;
                 minute = new Window();
                 return lastMinute;
@@ -514,6 +558,30 @@ namespace AudioSwitch
             }
         }
 
+        static string SenderLine(long gaps, long drops)
+        {
+            if (gaps < 0) return "not reported (needs sender 1.3.1+)";
+            return gaps + " capture gap" + (gaps == 1 ? "" : "s") + ", " + drops + " dropped frame" + (drops == 1 ? "" : "s");
+        }
+
+        // Audio each sender lost before sending: capture gaps (the capture buffer overflowed) and
+        // dropped frames (a client's send queue was full).
+        public string SenderText()
+        {
+            lock (l)
+            {
+                Func<bool, string> one = isPeer =>
+                {
+                    var c = isPeer ? peer : own;
+                    string last = lastMinute == null ? "collecting..." :
+                        SenderLine(isPeer ? lastMinute.PeerGaps : lastMinute.OwnGaps, isPeer ? lastMinute.PeerDrops : lastMinute.OwnDrops);
+                    return (isPeer ? "Other machine: " : "This machine: ") + "last minute " + last +
+                           (c.Gaps >= 0 ? "; since it started " + c.Gaps + " / " + c.Drops : "");
+                };
+                return one(true) + "\n" + one(false);
+            }
+        }
+
         public string NetText()
         {
             lock (l)
@@ -526,11 +594,15 @@ namespace AudioSwitch
             lock (l)
                 return "stalls=" + total.Stalls + " dropouts=" + total.Dropouts + " trims=" + total.Trims +
                        " reconnects=" + total.Disconnects + " probes-lost=" + total.ProbesLost + "/" + total.ProbesSent +
-                       " buffer-ms=" + (int)Volatile.Read(ref DepthMs) + " last-problem=[" + (LastProblem ?? "none") + "]";
+                       " buffer-ms=" + (int)Volatile.Read(ref DepthMs) +
+                       " peer-sender=" + (peer.Gaps >= 0 ? peer.Gaps + "gaps/" + peer.Drops + "drops" : "n/a") +
+                       " own-sender=" + (own.Gaps >= 0 ? own.Gaps + "gaps/" + own.Drops + "drops" : "n/a") +
+                       " last-problem=[" + (LastProblem ?? "none") + "]";
         }
 
         public const string CsvHeader = "time,mode,frames,stalls,worst_gap_ms,dropouts,dropout_ms,trims,trimmed_ms,avg_buffer_ms,max_buffer_ms," +
-                                        "reconnects,bad_frames,probes_sent,probes_lost,rtt_avg_ms,rtt_max_ms,ctl_avg_ms,ctl_unanswered,tcp_resent_whole_pc";
+                                        "reconnects,bad_frames,probes_sent,probes_lost,rtt_avg_ms,rtt_max_ms,ctl_avg_ms,ctl_unanswered,tcp_resent_whole_pc," +
+                                        "peer_capture_gaps,peer_send_drops,own_capture_gaps,own_send_drops";
 
         public static string CsvRow(Window w, string mode, long tcpResent)
         {
@@ -543,6 +615,8 @@ namespace AudioSwitch
                 w.ProbesOk > 0 ? f(w.RttSum / w.ProbesOk) : "", w.ProbesOk > 0 ? f(w.RttMax) : "",
                 w.CtlAsks > w.CtlMisses ? f(w.CtlSum / (w.CtlAsks - w.CtlMisses)) : "", w.CtlMisses.ToString(),
                 tcpResent >= 0 ? tcpResent.ToString() : "",
+                w.PeerGaps >= 0 ? w.PeerGaps.ToString() : "", w.PeerDrops >= 0 ? w.PeerDrops.ToString() : "",
+                w.OwnGaps >= 0 ? w.OwnGaps.ToString() : "", w.OwnDrops >= 0 ? w.OwnDrops.ToString() : "",
             });
         }
     }
@@ -1223,6 +1297,7 @@ namespace AudioSwitch
             var control = row("Switching link");
             var streamHealth = row("Stream health");
             var netHealth = row("Network");
+            var senders = row("Senders");
             var lastProblem = row("Last problem");
             var hotkey = row("Hotkey");
             var code = row("Pairing code");
@@ -1255,6 +1330,7 @@ namespace AudioSwitch
                 control.Text = peerState;
                 streamHealth.Text = health.StreamText(receiver != null && receiver.Feed);
                 netHealth.Text = health.NetText();
+                senders.Text = health.SenderText();
                 lastProblem.Text = health.LastProblem ?? "none";
                 hotkey.Text = hkName + " sends this machine's audio, " + NameOf(HotKeyWindow.PullMod(hkMod), hkVk) + " pulls the other's";
                 code.Text = crypto != null ? SwitchCrypto.Grouped(crypto.Code) : "MISSING: enter the other machine's code";
@@ -1716,13 +1792,46 @@ namespace AudioSwitch
             if (receiver != null && receiver.Feed &&
                 DateTime.UtcNow.Ticks - Interlocked.Read(ref lastPeerMsgTicks) > TimeSpan.FromSeconds(15).Ticks)
                 SetFeed(false, "no word from peer for 15 s");
+            if (++senderPollTick >= 10) { senderPollTick = 0; PollSenders(); }
             if (++healthTick >= 60) { healthTick = 0; RollHealth(); }
             ApplyRx();
             UpdateUi();
         }
 
-        int healthTick;
+        int healthTick, senderPollTick;
         long lastTcpResent = -1;
+
+        // Reads both senders' loss counters (sender 1.3.1+) off the UI thread.
+        void PollSenders()
+        {
+            string peerHost = CurrentPeerHost;
+            int peerPort = CurrentPeerSenderPort, ownPort = senderPort;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ReadSender(false, "127.0.0.1", ownPort);
+                if (peerHost != null) ReadSender(true, peerHost, peerPort);
+            });
+        }
+
+        void ReadSender(bool isPeer, string host, int port)
+        {
+            long gaps = -1, drops = -1;
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create("http://" + host + ":" + port + "/audioswitch/info");
+                req.Timeout = 2000;
+                req.ReadWriteTimeout = 2000;
+                using (var resp = req.GetResponse())
+                using (var rd = new StreamReader(resp.GetResponseStream()))
+                {
+                    var info = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(rd.ReadToEnd());
+                    if (info.ContainsKey("captureGaps")) gaps = Convert.ToInt64(info["captureGaps"]);
+                    if (info.ContainsKey("sendDrops")) drops = Convert.ToInt64(info["sendDrops"]);
+                }
+            }
+            catch { return; }   // unreachable: keep the last known counters
+            health.Sender(isPeer, gaps, gaps >= 0 ? drops : -1);
+        }
         string HealthCsv { get { return Path.Combine(dir, "health.csv"); } }
 
         // Once a minute: close the health window and append it to health.csv (capped at 1 MB, then restarted).

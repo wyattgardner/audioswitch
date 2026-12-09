@@ -1,9 +1,9 @@
 diff --git a/audioswitch.go b/audioswitch.go
 new file mode 100644
-index 0000000..644ef02
+index 0000000..74841ac
 --- /dev/null
 +++ b/audioswitch.go
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,147 @@
 +//go:build headless
 +
 +// AudioSwitch additions to the headless sender: optional encryption of the audio stream with a key
@@ -26,6 +26,8 @@ index 0000000..644ef02
 +	"strings"
 +	"sync"
 +	"time"
++
++	"AuOvIP/wcatools"
 +)
 +
 +type switchSettings struct {
@@ -101,6 +103,19 @@ index 0000000..644ef02
 +	}
 +}
 +
++// logCaptureHealth writes a line each minute in which audio was lost on this side.
++func logCaptureHealth() {
++	var gaps, drops uint64
++	for {
++		time.Sleep(time.Minute)
++		g, d := wcatools.CaptureGaps.Load(), sendDrops.Load()
++		if g != gaps || d != drops {
++			serverLogger.Infof("capture health, last minute: %d capture gaps (audio overwritten before it was read), %d frames dropped (client send queue full)", g-gaps, d-drops)
++		}
++		gaps, drops = g, d
++	}
++}
++
 +func encryptFrame(b []byte) []byte {
 +	settings.mu.RLock()
 +	encrypt, block, macKey := settings.encrypt, settings.block, settings.macKey
@@ -129,6 +144,9 @@ index 0000000..644ef02
 +		settings.mu.RLock()
 +		info := map[string]any{"protocol": 1, "encrypted": settings.encrypt, "keyLoaded": settings.keyLoaded}
 +		settings.mu.RUnlock()
++		// Cumulative since the sender started; AudioSwitch turns them into per-minute figures.
++		info["captureGaps"] = wcatools.CaptureGaps.Load()
++		info["sendDrops"] = sendDrops.Load()
 +		w.Header().Set("Content-Type", "application/json")
 +		_ = json.NewEncoder(w).Encode(info)
 +	})
@@ -158,10 +176,10 @@ index 8f33f81..432c178 100644
  import (
 diff --git a/main_headless.go b/main_headless.go
 new file mode 100644
-index 0000000..82044ae
+index 0000000..6816ea1
 --- /dev/null
 +++ b/main_headless.go
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,123 @@
 +//go:build headless
 +
 +// Headless sender: the same capture and server code as the GUI's Sender
@@ -253,6 +271,7 @@ index 0000000..82044ae
 +	if *keyFile != "" {
 +		loadSwitchSettings(*keyFile, *prefsFile)
 +		go watchSwitchSettings(*keyFile, *prefsFile)
++		go logCaptureHealth()
 +		transformFrame = encryptFrame
 +	} else {
 +		serverLogger.Infof("audio encryption: off (no -keyfile)")
@@ -285,10 +304,21 @@ index 0000000..82044ae
 +	os.Exit(1)
 +}
 diff --git a/server.go b/server.go
-index 70fb2df..1e5bf91 100644
+index 70fb2df..cd6c6b2 100644
 --- a/server.go
 +++ b/server.go
-@@ -227,6 +227,7 @@ func startServing(ctx context.Context, listenPort string) {
+@@ -30,6 +30,10 @@ var serverCtl struct {
+ 	running bool
+ }
+ 
++// sendDrops counts audio frames thrown away because a client's send queue was full
++// (its websocket writes were blocked for longer than the queue covers).
++var sendDrops atomic.Uint64
++
+ // websocket clients (single port for HTTP + audio streaming)
+ type wsClient struct {
+ 	conn      *websocket.Conn
+@@ -227,6 +231,7 @@ func startServing(ctx context.Context, listenPort string) {
  		doneServing = true
  	}()
  	mux := http.NewServeMux()
@@ -296,7 +326,31 @@ index 70fb2df..1e5bf91 100644
  	srv := &http.Server{
  		Addr:    ":" + listenPort,
  		Handler: mux,
-@@ -486,7 +487,7 @@ func startServing(ctx context.Context, listenPort string) {
+@@ -401,7 +406,14 @@ func startServing(ctx context.Context, listenPort string) {
+ 							return
+ 						}
+ 						if len(audioData) == 0 {
+-							time.Sleep(time.Millisecond)
++							// Nothing buffered: wait for the engine's "data ready" event instead of
++							// polling. The timeout covers a missed event or a device that stops signalling.
++							select {
++							case <-s.stopCh:
++								return
++							case <-s.dr.Ready():
++							case <-time.After(20 * time.Millisecond):
++							}
+ 							continue
+ 						}
+ 
+@@ -410,6 +422,7 @@ func startServing(ctx context.Context, listenPort string) {
+ 							select {
+ 							case c.sendCh <- audioData:
+ 							default:
++								sendDrops.Add(1)
+ 							}
+ 						}
+ 						s.mu.Unlock()
+@@ -486,7 +499,7 @@ func startServing(ctx context.Context, listenPort string) {
  						return
  					}
  					cl.conn.SetWriteDeadline(time.Now().Add(pongWait))
@@ -321,3 +375,55 @@ index 4330847..476221c 100644
  		return err
  	}
  	return nil
+diff --git a/wcatools/reader.go b/wcatools/reader.go
+index ae4f41d..dee2d5d 100644
+--- a/wcatools/reader.go
++++ b/wcatools/reader.go
+@@ -2,6 +2,7 @@ package wcatools
+ 
+ import (
+ 	"fmt"
++	"sync/atomic"
+ 	"unsafe"
+ 
+ 	"github.com/moutend/go-wca/pkg/wca"
+@@ -11,8 +12,15 @@ import (
+ const (
+ 	waitObject0 = uint32(0)
+ 	waitTimeout = uint32(0x102)
++
++	// AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: the engine overwrote audio we hadn't read yet.
++	bufferFlagsDataDiscontinuity = uint32(0x1)
+ )
+ 
++// CaptureGaps counts packets flagged as a data discontinuity: audio lost because the capture
++// buffer filled before it was read. Shared by every reader in the process.
++var CaptureGaps atomic.Uint64
++
+ type DeviceReader struct {
+ 	client     *wca.IAudioClient
+ 	capture    *wca.IAudioCaptureClient
+@@ -78,8 +86,10 @@ func NewDeviceReader(deviceID string) (*DeviceReader, error) {
+ 		return nil, err
+ 	}
+ 
+-	// Request ~10ms buffer
+-	hnsBufferDuration := 1_000_000 // 10ms in 100ns units
++	// Request a 200 ms buffer. In loopback mode this is only how much the engine holds for us
++	// before overwriting; packets are read as soon as they're ready, so it adds no latency.
++	// (10 ms lost audio whenever the capture loop was a few ms late.)
++	hnsBufferDuration := 2_000_000 // 200ms in 100ns units
+ 	if err := client.Initialize(
+ 		wca.AUDCLNT_SHAREMODE_SHARED,
+ 		wca.AUDCLNT_STREAMFLAGS_LOOPBACK|wca.AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+@@ -195,6 +205,10 @@ func (r *DeviceReader) Read() ([]byte, error) {
+ 		return nil, err
+ 	}
+ 
++	if flags&bufferFlagsDataDiscontinuity != 0 {
++		CaptureGaps.Add(1)
++	}
++
+ 	totalBytes := int(numFrames) * r.blockAlign
+ 
+ 	// Should be impossible since we already checked numFramesInNextPacket, so GetBuffer should have to return data

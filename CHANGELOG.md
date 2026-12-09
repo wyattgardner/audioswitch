@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.1] - 2026-12-09
+
+- **Sender capture fix.** The headless sender asked Windows for a 10 ms loopback capture buffer, so any time its capture loop ran a few ms late, Windows overwrote audio before it was read. That audio was lost outright, with no burst for the receiver to notice. The buffer is now 200 ms. In loopback mode that adds no latency, because packets are still read the moment they're ready.
+- The capture loop waits on the audio engine's "data ready" event (with a 20 ms fallback) instead of polling every 1 ms.
+- **Sender loss counters.** The sender counts capture gaps (packets Windows flagged as overwritten) and dropped frames (a client's send queue was full because its websocket writes were blocked), reports them on `/audioswitch/info`, and logs a line for any minute with losses. One capture gap when a stream starts is normal.
+- AudioSwitch reads both senders' counters every 10 s. The status window has a **Senders** row, `events.log` gets a `health:` line when either sender loses audio, `state.txt` shows `peer-sender=` and `own-sender=`, and `health.csv` gains four columns. A 1.3.0 or older sender shows as "not reported".
+- Both the sender and AudioSwitch changed: update both on both machines.
+
 ## [1.3.0] - 2026-12-09
 
 - **Connection health monitor.** The status window has three new rows: Stream health, Network and Last problem. They show the last full minute and totals since start. Audio rides TCP, so a lost packet never drops audio outright: TCP resends it and everything behind it waits. AudioSwitch now counts what you actually hear:
