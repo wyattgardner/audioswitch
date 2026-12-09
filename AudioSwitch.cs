@@ -169,6 +169,9 @@ namespace AudioSwitch
 
         void Loop()
         {
+            // After a working stream ends (device change, sender restart), reconnect quickly: 300 ms, then
+            // every second for a few tries while the other side settles, then back to every 3 s.
+            int quickRetries = 0;
             while (!stop)
             {
                 WasapiOut output = null;
@@ -216,6 +219,9 @@ namespace AudioSwitch
                     buf.DiscardOnBufferOverflow = true;
                     output = new WasapiOut(AudioClientShareMode.Shared, true, 50);
                     output.Init(buf);
+                    // The output device failing (unplugged, invalidated) stops playback with an error: reconnect,
+                    // which opens the current default output. Our own Stop() reports no error and is ignored.
+                    output.PlaybackStopped += (sender, e) => { if (e.Exception != null && !stop) Kick(); };
                     output.Play();
 
                     ws = new ClientWebSocket();
@@ -225,6 +231,8 @@ namespace AudioSwitch
 
                     Status = "connected " + rate + " Hz " + channels + " ch, " + (encrypted ? "encrypted" : "unencrypted");
                     wasConnected = true;
+                    quickRetries = 6;
+                    var recentTrims = new Queue<double>();
                     int maxLag = fmt.AverageBytesPerSecond * 150 / 1000;
                     double bytesPerMs = fmt.AverageBytesPerSecond / 1000.0;
                     var rx = new byte[1 << 16];
@@ -309,6 +317,13 @@ namespace AudioSwitch
                         {
                             health.Trim(buf.BufferedBytes / bytesPerMs, true);
                             buf.ClearBuffer();
+                            // Trims spread over time (3 within 2 s, at least 250 ms apart end to end) mean the output
+                            // isn't playing what we give it: its device went away or stalled. Reconnect, which reopens
+                            // the current default output. A backlog landing all at once after a stall trims several
+                            // times within milliseconds and doesn't count.
+                            recentTrims.Enqueue(now);
+                            while (recentTrims.Count > 0 && now - recentTrims.Peek() > 2000) recentTrims.Dequeue();
+                            if (recentTrims.Count >= 3 && now - recentTrims.Peek() >= 250) throw new Exception("the output device isn't playing (3 trims in 2 s), reopening it");
                         }
                         buf.AddSamples(data, 0, data.Length);
                         depthAfterAdd = buf.BufferedBytes / bytesPerMs;
@@ -339,7 +354,9 @@ namespace AudioSwitch
                     if (output != null) { try { output.Stop(); output.Dispose(); } catch { } }
                 }
             retry:
-                if (!stop) wake.WaitOne(3000);
+                int delay = 3000;
+                if (quickRetries > 0) { delay = quickRetries == 6 ? 300 : 1000; quickRetries--; }
+                if (!stop) wake.WaitOne(delay);
             }
         }
     }
@@ -1145,6 +1162,25 @@ namespace AudioSwitch
         readonly uint myPid = (uint)Process.GetCurrentProcess().Id;
         string RxFile { get { return Path.Combine(dir, "rx-muted.txt"); } }
 
+        // Sessions on every active output, not just the default: after the default changes, apps muted on
+        // the old device must still be found to unmute them.
+        static IEnumerable<AudioSessionControl> AllRenderSessions()
+        {
+            foreach (var dev in new MMDeviceEnumerator().EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+            {
+                var list = new List<AudioSessionControl>();
+                try
+                {
+                    var mgr = dev.AudioSessionManager;
+                    mgr.RefreshSessions();
+                    var all = mgr.Sessions;
+                    for (int i = 0; i < all.Count; i++) list.Add(all[i]);
+                }
+                catch { }
+                foreach (var x in list) yield return x;
+            }
+        }
+
         static IEnumerable<AudioSessionControl> RenderSessions()
         {
             var mgr = new MMDeviceEnumerator().GetDefaultAudioEndpoint(DataFlow.Render, Role.Console).AudioSessionManager;
@@ -1188,7 +1224,7 @@ namespace AudioSwitch
             if (rxMuted.Count == 0) return;
             try
             {
-                foreach (var s in RenderSessions())
+                foreach (var s in AllRenderSessions())
                 {
                     string id = s.GetSessionIdentifier;
                     if (id != null && rxMuted.ContainsKey(id) && s.SimpleAudioVolume.Mute) s.SimpleAudioVolume.Mute = false;
@@ -1230,6 +1266,50 @@ namespace AudioSwitch
             bool rx = receiver != null && receiver.Feed && !sending;
             if (rx) MuteOthers();
             else RestoreOthers(sending ? "we started sending" : "left receive mode");
+        }
+
+        // Windows tells us when the default output changes. Reopen the receiver's output on the new device,
+        // move the send-mode endpoint mute to it, and let the next tick re-mute apps there in receive mode.
+        class DeviceWatcher : NAudio.CoreAudioApi.Interfaces.IMMNotificationClient
+        {
+            readonly Action<string> defaultChanged;
+            public DeviceWatcher(Action<string> defaultChanged) { this.defaultChanged = defaultChanged; }
+            public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+            {
+                if (flow == DataFlow.Render && role == Role.Console) defaultChanged(defaultDeviceId);
+            }
+            public void OnDeviceStateChanged(string deviceId, DeviceState newState) { }
+            public void OnDeviceAdded(string pwstrDeviceId) { }
+            public void OnDeviceRemoved(string deviceId) { }
+            public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
+        }
+
+        MMDeviceEnumerator deviceEvents;
+        DeviceWatcher deviceWatcher;
+
+        void WatchDefaultOutput()
+        {
+            try
+            {
+                deviceEvents = new MMDeviceEnumerator();
+                deviceWatcher = new DeviceWatcher(id => invoker.BeginInvoke((MethodInvoker)delegate { DefaultOutputChanged(id); }));
+                deviceEvents.RegisterEndpointNotificationCallback(deviceWatcher);
+            }
+            catch (Exception e) { Log("can't watch for output device changes: " + e.Message); }
+        }
+
+        void DefaultOutputChanged(string id)
+        {
+            string name = id;
+            try { name = new MMDeviceEnumerator().GetDevice(id).FriendlyName; } catch { }
+            Log("default output changed to " + name);
+            if (receiver != null) receiver.Kick();
+            if (sending)
+            {
+                MuteEndpoint(false);
+                MuteEndpoint(true);
+            }
+            if (rxMuted.Count > 0) { RestoreOthers("default output changed"); ApplyRx(); }
         }
 
         void StartDiscovery()
@@ -1506,6 +1586,7 @@ namespace AudioSwitch
 
 
             LoadNetwork();
+            WatchDefaultOutput();
             UpdateUi();
 
             timer.Interval = 1000;
@@ -2061,6 +2142,7 @@ namespace AudioSwitch
             }
             if (receiver != null) { receiver.Feed = false; receiver.Stop(); }
             if (discovery != null) discovery.Stop();
+            if (deviceEvents != null) { try { deviceEvents.UnregisterEndpointNotificationCallback(deviceWatcher); } catch { } }
             RestoreOthers("exit");
             if (listener != null) { try { listener.Stop(); } catch { } }
             hk.Dispose();

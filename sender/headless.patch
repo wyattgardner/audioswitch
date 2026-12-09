@@ -176,10 +176,10 @@ index 8f33f81..432c178 100644
  import (
 diff --git a/main_headless.go b/main_headless.go
 new file mode 100644
-index 0000000..6816ea1
+index 0000000..03ccabc
 --- /dev/null
 +++ b/main_headless.go
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,135 @@
 +//go:build headless
 +
 +// Headless sender: the same capture and server code as the GUI's Sender
@@ -226,12 +226,17 @@ index 0000000..6816ea1
 +// watchPlaybackDevice logs whenever the default playback device appears, changes or goes away.
 +// With no active playback device Windows renders nothing, loopback has nothing to capture and
 +// /getAudioConfig answers 500, so say so plainly in the log.
++// It checks every second, and when the default changes it ends the streams of receivers that asked
++// for "default", so they reconnect to the new device within about a second.
 +func watchPlaybackDevice() {
-+	last := "unset"
++	last, lastID := "unset", ""
 +	for {
-+		name := ""
++		name, id := "", ""
 +		if cfg, err := wcatools.GetDefaultDeviceInfo(); err == nil {
 +			name = cfg.Name
++		}
++		if d, err := wcatools.GetDefaultDeviceID(); err == nil {
++			id = d
 +		}
 +		if name != last {
 +			if name == "" {
@@ -241,7 +246,14 @@ index 0000000..6816ea1
 +			}
 +			last = name
 +		}
-+		time.Sleep(10 * time.Second)
++		if id != "" && lastID != "" && id != lastID {
++			n := kickDefaultClients("default playback device changed")
++			serverLogger.Infof("default playback device changed: ended %d stream(s) so they reconnect to it", n)
++		}
++		if id != "" {
++			lastID = id
++		}
++		time.Sleep(time.Second)
 +	}
 +}
 +
@@ -304,10 +316,10 @@ index 0000000..6816ea1
 +	os.Exit(1)
 +}
 diff --git a/server.go b/server.go
-index 70fb2df..cd6c6b2 100644
+index 70fb2df..b91dad7 100644
 --- a/server.go
 +++ b/server.go
-@@ -30,6 +30,10 @@ var serverCtl struct {
+@@ -30,12 +30,64 @@ var serverCtl struct {
  	running bool
  }
  
@@ -318,7 +330,80 @@ index 70fb2df..cd6c6b2 100644
  // websocket clients (single port for HTTP + audio streaming)
  type wsClient struct {
  	conn      *websocket.Conn
-@@ -227,6 +231,7 @@ func startServing(ctx context.Context, listenPort string) {
+ 	sendCh    chan []byte
+ 	deviceID  string
+ 	bytesSent uint64
++	// followsDefault: the client asked for the default device, so it's sent away when that changes.
++	followsDefault bool
++}
++
++// kickClient ends a client's stream with a websocket close frame, so its receiver reconnects at once
++// (picking up the device and audio format afresh) instead of sitting on a socket that carries nothing.
++// WriteControl and Close are safe to call alongside the client's writer goroutine.
++func kickClient(cl *wsClient, why string) {
++	_ = cl.conn.WriteControl(websocket.CloseMessage,
++		websocket.FormatCloseMessage(websocket.CloseGoingAway, why), time.Now().Add(time.Second))
++	cl.conn.Close()
++}
++
++// kickSessionClients ends every stream of a capture session that has stopped.
++func kickSessionClients(s *CaptureSession, why string) int {
++	s.mu.Lock()
++	kick := make([]*wsClient, 0, len(s.clients))
++	for _, c := range s.clients {
++		kick = append(kick, c)
++	}
++	s.mu.Unlock()
++	for _, c := range kick {
++		kickClient(c, why)
++	}
++	return len(kick)
++}
++
++// kickDefaultClients ends the streams of clients that asked for the default device, after it changed.
++func kickDefaultClients(why string) int {
++	if captureManager == nil {
++		return 0
++	}
++	var kick []*wsClient
++	captureManager.mu.Lock()
++	for _, s := range captureManager.sessions {
++		s.mu.Lock()
++		for _, c := range s.clients {
++			if c.followsDefault {
++				kick = append(kick, c)
++			}
++		}
++		s.mu.Unlock()
++	}
++	captureManager.mu.Unlock()
++	for _, c := range kick {
++		kickClient(c, why)
++	}
++	return len(kick)
+ }
+ 
+ var wsClients = make(map[int]*wsClient)
+@@ -106,12 +158,17 @@ func startServer(listenPort string) {
+ 		// Handle device removal
+ 		if event == wcatools.DeviceRemoved {
+ 			captureManager.mu.Lock()
+-			if session, ok := captureManager.sessions[deviceID]; ok {
++			session, ok := captureManager.sessions[deviceID]
++			if ok {
+ 				// Stop session
+ 				close(session.stopCh)
+ 				delete(captureManager.sessions, deviceID)
+ 			}
+ 			captureManager.mu.Unlock()
++			if ok {
++				n := kickSessionClients(session, "playback device removed")
++				serverLogger.Infof("playback device removed: ended %d stream(s) so they reconnect", n)
++			}
+ 		}
+ 	})
+ 	defer stopMonitor()
+@@ -227,6 +284,7 @@ func startServing(ctx context.Context, listenPort string) {
  		doneServing = true
  	}()
  	mux := http.NewServeMux()
@@ -326,7 +411,40 @@ index 70fb2df..cd6c6b2 100644
  	srv := &http.Server{
  		Addr:    ":" + listenPort,
  		Handler: mux,
-@@ -401,7 +406,14 @@ func startServing(ctx context.Context, listenPort string) {
+@@ -341,7 +399,8 @@ func startServing(ctx context.Context, listenPort string) {
+ 
+ 		// Get requested device ID
+ 		requestedDeviceID := r.URL.Query().Get("deviceID")
+-		if requestedDeviceID == "" || requestedDeviceID == "default" {
++		followsDefault := requestedDeviceID == "" || requestedDeviceID == "default"
++		if followsDefault {
+ 			// Resolve default
+ 			defID, err := wcatools.GetDefaultDeviceID()
+ 			if err == nil {
+@@ -361,6 +420,8 @@ func startServing(ctx context.Context, listenPort string) {
+ 			conn:     conn,
+ 			sendCh:   make(chan []byte, 80),
+ 			deviceID: requestedDeviceID,
++
++			followsDefault: followsDefault,
+ 		}
+ 		wsClients[id] = cl
+ 		wsClientsMu.Unlock()
+@@ -397,11 +458,28 @@ func startServing(ctx context.Context, listenPort string) {
+ 					default:
+ 						audioData, err := s.dr.Read()
+ 						if err != nil {
++							// Typically AUDCLNT_E_DEVICE_INVALIDATED after a device change. Retire this
++							// session and end its streams: the receivers reconnect and get a fresh capture of
++							// whatever the device is now, in its current format.
+ 							serverLogger.Errorf("read error for %s: %v", s.deviceID, err)
++							captureManager.mu.Lock()
++							if captureManager.sessions[s.deviceID] == s {
++								delete(captureManager.sessions, s.deviceID)
++							}
++							captureManager.mu.Unlock()
++							n := kickSessionClients(s, "capture failed")
++							serverLogger.Infof("capture for %s stopped: ended %d stream(s) so they reconnect", s.deviceID, n)
  							return
  						}
  						if len(audioData) == 0 {
@@ -342,7 +460,7 @@ index 70fb2df..cd6c6b2 100644
  							continue
  						}
  
-@@ -410,6 +422,7 @@ func startServing(ctx context.Context, listenPort string) {
+@@ -410,6 +488,7 @@ func startServing(ctx context.Context, listenPort string) {
  							select {
  							case c.sendCh <- audioData:
  							default:
@@ -350,7 +468,21 @@ index 70fb2df..cd6c6b2 100644
  							}
  						}
  						s.mu.Unlock()
-@@ -486,7 +499,7 @@ func startServing(ctx context.Context, listenPort string) {
+@@ -442,11 +521,12 @@ func startServing(ctx context.Context, listenPort string) {
+ 				captureManager.mu.Lock()
+ 				if session, ok := captureManager.sessions[cl.deviceID]; ok {
+ 					session.mu.Lock()
++					_, member := session.clients[id]
+ 					delete(session.clients, id)
+ 					clientCount := len(session.clients)
+ 					session.mu.Unlock()
+ 
+-					if clientCount == 0 {
++					if member && clientCount == 0 {
+ 						// Stop session if no clients left
+ 						close(session.stopCh)
+ 						delete(captureManager.sessions, cl.deviceID)
+@@ -486,7 +566,7 @@ func startServing(ctx context.Context, listenPort string) {
  						return
  					}
  					cl.conn.SetWriteDeadline(time.Now().Add(pongWait))

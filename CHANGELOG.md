@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.3.3] - 2026-12-09
+
+Changing the default playback device no longer breaks the stream. Update both the sender and AudioSwitch on both machines.
+
+- **Sender follows the default device.** It checks the default playback device every second (was every 10 s, and only logged it). When it changes, every stream that asked for "default" is ended with a websocket close, so its receiver reconnects at once and captures the new device in that device's format. Reopening capture under an open stream would keep sending in the old format, which the receiver only learns when it connects.
+- **Sender recovers from capture errors.** A capture read error (such as `AUDCLNT_E_DEVICE_INVALIDATED`) used to end capture while the receivers' sockets stayed open and silent. They only noticed after a 60 s receive timeout. Now the dead session is retired and its streams are closed. The same goes for a removed device. A client's cleanup no longer touches a newer session for the same device.
+- **Receiver reconnects fast.** After a working stream ends, the first retry is after 300 ms, then every second for 5 tries, then every 3 s as before.
+- **Receiver follows its own output device.** AudioSwitch listens for Windows' default output change (`IMMNotificationClient`) and reconnects, which reopens playback on the new device. It also reconnects if the output device fails while playing, or if trims keep coming (3 within 2 s, spread over at least 250 ms), which means the output isn't playing. A backlog burst after a stall doesn't count.
+- In send mode, the endpoint mute moves to the new default device. In receive mode, apps muted on the old device are unmuted (restore now checks every output device) and apps on the new one are muted.
+
 ## [1.3.2] - 2026-12-09
 
 - `health.csv` from an older version (other columns) is moved to `health-old-columns.csv` and a new file is started, so a file never mixes column sets. 1.3.1 kept appending 24-column rows under the 20-column 1.3.0 header.
