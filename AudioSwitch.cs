@@ -127,13 +127,15 @@ namespace AudioSwitch
         readonly Func<int> port;
         readonly Func<SwitchCrypto> crypto;
         readonly Func<bool> requireEncryption;
+        readonly Health health;
         volatile bool stop;
         ClientWebSocket ws;
         readonly AutoResetEvent wake = new AutoResetEvent(false);
 
         // host and port are read on every connection attempt, so a peer that moves is followed.
-        public Receiver(Func<string> host, Func<int> port, Func<SwitchCrypto> crypto, Func<bool> requireEncryption)
+        public Receiver(Func<string> host, Func<int> port, Func<SwitchCrypto> crypto, Func<bool> requireEncryption, Health health)
         {
+            this.health = health;
             this.host = host;
             this.port = port;
             this.crypto = crypto;
@@ -170,6 +172,7 @@ namespace AudioSwitch
             while (!stop)
             {
                 WasapiOut output = null;
+                bool wasConnected = false;
                 try
                 {
                     string h = host();
@@ -221,10 +224,21 @@ namespace AudioSwitch
                         ws.ConnectAsync(new Uri("ws://" + baseHost + "/audio?deviceID=default"), cts.Token).Wait();
 
                     Status = "connected " + rate + " Hz " + channels + " ch, " + (encrypted ? "encrypted" : "unencrypted");
+                    wasConnected = true;
                     int maxLag = fmt.AverageBytesPerSecond * 150 / 1000;
+                    double bytesPerMs = fmt.AverageBytesPerSecond / 1000.0;
                     var rx = new byte[1 << 16];
                     var msg = new MemoryStream();
                     int badFrames = 0;
+
+                    // Stall detection (see Health). A gap over StallMs opens a check: if, within the next
+                    // BurstWindowMs, clearly more audio arrives than real time would deliver, the frames were
+                    // held up in transit. Otherwise the source just went quiet and resumed.
+                    const double StallMs = 120, BurstWindowMs = 60;
+                    var clock = Stopwatch.StartNew();
+                    double lastArrival = -1, gapStart = -1, gapMs = 0, burstAudioMs = 0, depthAtGap = 0;
+                    bool gapFeeding = false;
+                    double depthAfterAdd = 0;
 
                     while (!stop && ws.State == WebSocketState.Open)
                     {
@@ -244,27 +258,71 @@ namespace AudioSwitch
                             data = keys.Decrypt(data);
                             if (data == null)
                             {
+                                health.DecryptFail();
                                 if (++badFrames >= 25) throw new StatusException("can't decrypt the peer's audio: the pairing codes don't match");
                                 continue;
                             }
                             badFrames = 0;
                         }
 
-                        if (!Feed)
+                        bool feeding = Feed;
+                        double now = clock.Elapsed.TotalMilliseconds;
+                        double frameMs = data.Length / bytesPerMs;
+                        if (gapStart >= 0)
+                        {
+                            burstAudioMs += frameMs;
+                            double elapsed = now - gapStart;
+                            if (burstAudioMs >= elapsed + 0.4 * gapMs)
+                            {
+                                // Held-up audio arrived in a burst: a network stall. While playing, the buffer
+                                // covered depthAtGap of it; the rest was silence.
+                                health.Stall(gapMs, gapFeeding ? Math.Max(0, gapMs - depthAtGap) : 0, gapFeeding);
+                                gapStart = -1;
+                            }
+                            else if (elapsed > BurstWindowMs) gapStart = -1;   // normal rate: the source was quiet
+                        }
+                        if (lastArrival >= 0 && now - lastArrival > StallMs && gapStart < 0)
+                        {
+                            gapStart = now;
+                            gapMs = now - lastArrival;
+                            burstAudioMs = frameMs;
+                            depthAtGap = depthAfterAdd;
+                            gapFeeding = feeding;
+                            // A single frame that already carries the whole gap's worth of audio settles it at once.
+                            if (burstAudioMs >= 0.4 * gapMs + 20)
+                            {
+                                health.Stall(gapMs, feeding ? Math.Max(0, gapMs - depthAtGap) : 0, feeding);
+                                gapStart = -1;
+                            }
+                        }
+                        lastArrival = now;
+
+                        if (!feeding)
                         {
                             if (buf.BufferedBytes > 0) buf.ClearBuffer();
+                            depthAfterAdd = 0;
+                            health.Frame(0, false);
                             continue;
                         }
                         // Drop the backlog instead of letting latency creep up.
-                        if (buf.BufferedBytes > maxLag) buf.ClearBuffer();
+                        if (buf.BufferedBytes > maxLag)
+                        {
+                            health.Trim(buf.BufferedBytes / bytesPerMs, true);
+                            buf.ClearBuffer();
+                        }
                         buf.AddSamples(data, 0, data.Length);
+                        depthAfterAdd = buf.BufferedBytes / bytesPerMs;
+                        health.Frame(depthAfterAdd, true);
                     }
                     Status = "disconnected";
+                    if (wasConnected && !stop) health.Disconnected("peer closed the stream");
+                    wasConnected = false;
                 }
                 catch (Exception e)
                 {
                     Exception inner = e;
                     while (inner.InnerException != null) inner = inner.InnerException;
+                    if (wasConnected && !stop) health.Disconnected(inner.Message);
                     if (inner is StatusException) { Status = inner.Message; goto retry; }
                     var http = inner as WebException;
                     var resp = http != null ? http.Response as HttpWebResponse : null;
@@ -283,6 +341,209 @@ namespace AudioSwitch
             retry:
                 if (!stop) wake.WaitOne(3000);
             }
+        }
+    }
+
+    // Connection health for the incoming stream and the path to the peer.
+    //
+    // Audio rides a websocket (TCP), so a lost packet never shows up as missing audio: TCP resends it and
+    // everything behind it waits. What you hear is one of these, and each is counted:
+    //   stall    frames stop arriving, then the backlog lands in a burst (a lost packet or a busy link).
+    //            A pause followed by audio at the normal rate is the source going quiet, not a stall.
+    //   dropout  the playback buffer ran dry during a stall: a gap in the sound.
+    //   trim     the buffer passed 150 ms (a burst after a stall, or clock drift) and the backlog was
+    //            thrown away to keep latency down: a skip.
+    // UDP probes on the discovery port measure real packet loss and round-trip time on the LAN path.
+    class Health
+    {
+        public class Window
+        {
+            public int Frames, Stalls, Dropouts, Trims, DecryptFails, Disconnects;
+            public double MaxGapMs, DropoutMs, TrimmedMs;
+            public double DepthSum, DepthMax; public int DepthN;
+            public int ProbesSent, ProbesLost, ProbesOk; public double RttSum, RttMax;
+            public int CtlAsks, CtlMisses; public double CtlSum, CtlMax;
+        }
+
+        readonly object l = new object();
+        Window minute = new Window(), lastMinute, total = new Window();
+        public volatile string LastProblem;
+        public volatile bool PeerAnswersProbes;
+        public double DepthMs;   // current playback buffer, ms (receiver thread writes, UI reads)
+        readonly Action<string> log;
+        DateTime lastDropoutLog = DateTime.MinValue; int unloggedDropouts;
+
+        public Health(Action<string> log) { this.log = log; }
+
+        void Both(Action<Window> a) { lock (l) { a(minute); a(total); } }
+
+        void Problem(string what)
+        {
+            LastProblem = DateTime.Now.ToString("HH:mm:ss") + " " + what;
+        }
+
+        public void Frame(double depthMs, bool feeding)
+        {
+            Volatile.Write(ref DepthMs, depthMs);
+            Both(w =>
+            {
+                w.Frames++;
+                if (feeding) { w.DepthSum += depthMs; w.DepthN++; if (depthMs > w.DepthMax) w.DepthMax = depthMs; }
+            });
+        }
+
+        public void Stall(double gapMs, double dropoutMs, bool feeding)
+        {
+            Both(w =>
+            {
+                w.Stalls++;
+                if (gapMs > w.MaxGapMs) w.MaxGapMs = gapMs;
+                if (dropoutMs > 0) { w.Dropouts++; w.DropoutMs += dropoutMs; }
+            });
+            string what = "stall " + (int)gapMs + " ms" + (dropoutMs > 0 ? ", " + (int)dropoutMs + " ms of silence" : "");
+            Problem(what);
+            // Every stall while playing is worth a line; while not playing, only the long ones.
+            if (feeding || gapMs >= 500)
+            {
+                if (dropoutMs > 0 && (DateTime.UtcNow - lastDropoutLog).TotalSeconds < 5) { unloggedDropouts++; return; }
+                lastDropoutLog = DateTime.UtcNow;
+                log("health: " + what + (feeding ? "" : " (not playing)") +
+                    (unloggedDropouts > 0 ? " (+" + unloggedDropouts + " more in the last 5 s)" : ""));
+                unloggedDropouts = 0;
+            }
+        }
+
+        public void Trim(double trimmedMs, bool feeding)
+        {
+            Both(w => { w.Trims++; w.TrimmedMs += trimmedMs; });
+            if (!feeding) return;
+            Problem("trimmed " + (int)trimmedMs + " ms backlog");
+            log("health: buffer reached " + (int)trimmedMs + " ms, dropped the backlog (audible skip)");
+        }
+
+        public void DecryptFail() { Both(w => w.DecryptFails++); }
+
+        public void Disconnected(string why)
+        {
+            Both(w => w.Disconnects++);
+            Problem("stream dropped: " + why);
+            log("health: stream dropped: " + why);
+        }
+
+        public void ProbeSent() { Both(w => w.ProbesSent++); }
+
+        public void ProbeReply(double rttMs)
+        {
+            PeerAnswersProbes = true;
+            Both(w => { w.ProbesOk++; w.RttSum += rttMs; if (rttMs > w.RttMax) w.RttMax = rttMs; });
+            if (rttMs >= 50) { Problem("LAN round trip " + (int)rttMs + " ms"); log("health: slow LAN round trip " + (int)rttMs + " ms"); }
+        }
+
+        int lostRun;
+        public void ProbeLost()
+        {
+            if (!PeerAnswersProbes) return;   // an older peer that doesn't answer probes isn't packet loss
+            Both(w => w.ProbesLost++);
+            Problem("probe lost");
+            if (++lostRun == 3) log("health: 3+ UDP probes in a row lost to the peer");
+        }
+
+        public void ProbeRunOk() { lostRun = 0; }
+
+        public void Control(double ms)
+        {
+            Both(w =>
+            {
+                w.CtlAsks++;
+                if (ms < 0) { w.CtlMisses++; return; }
+                w.CtlSum += ms; if (ms > w.CtlMax) w.CtlMax = ms;
+            });
+        }
+
+        // Called once a minute: closes the current window and returns it.
+        public Window Roll()
+        {
+            lock (l)
+            {
+                lastMinute = minute;
+                minute = new Window();
+                return lastMinute;
+            }
+        }
+
+        static string Ms(double v) { return v < 10 ? v.ToString("0.0") : ((int)v).ToString(); }
+
+        static string StreamLine(Window w)
+        {
+            string s = w.Stalls + " stall" + (w.Stalls == 1 ? "" : "s");
+            if (w.Stalls > 0) s += " (worst " + (int)w.MaxGapMs + " ms)";
+            s += ", " + w.Dropouts + " dropout" + (w.Dropouts == 1 ? "" : "s");
+            if (w.Dropouts > 0) s += " (" + (int)w.DropoutMs + " ms)";
+            s += ", " + w.Trims + " trim" + (w.Trims == 1 ? "" : "s");
+            if (w.Disconnects > 0) s += ", " + w.Disconnects + " reconnect" + (w.Disconnects == 1 ? "" : "s");
+            if (w.DecryptFails > 0) s += ", " + w.DecryptFails + " bad frames";
+            return s;
+        }
+
+        static string NetLine(Window w, bool answers)
+        {
+            string s;
+            if (w.ProbesSent == 0) s = "no probes yet";
+            else if (!answers) s = "peer doesn't answer UDP probes (needs AudioSwitch 1.3+)";
+            else
+            {
+                s = "UDP " + w.ProbesLost + "/" + w.ProbesSent + " lost";
+                if (w.ProbesSent > 0) s += " (" + (100.0 * w.ProbesLost / w.ProbesSent).ToString("0.#") + "%)";
+                if (w.ProbesOk > 0) s += ", RTT " + Ms(w.RttSum / w.ProbesOk) + " avg / " + Ms(w.RttMax) + " max ms";
+            }
+            if (w.CtlAsks > 0)
+                s += "; control " + (w.CtlAsks - w.CtlMisses > 0 ? Ms(w.CtlSum / (w.CtlAsks - w.CtlMisses)) + " ms" : "-") +
+                     (w.CtlMisses > 0 ? ", " + w.CtlMisses + "/" + w.CtlAsks + " unanswered" : "");
+            return s;
+        }
+
+        public string StreamText(bool feeding)
+        {
+            lock (l)
+            {
+                string depth = feeding ? "buffer " + (int)Volatile.Read(ref DepthMs) + " ms now" : "not playing";
+                if (lastMinute != null && lastMinute.DepthN > 0)
+                    depth += ", " + (int)(lastMinute.DepthSum / lastMinute.DepthN) + " avg / " + (int)lastMinute.DepthMax + " max last min";
+                return depth + "\nLast minute: " + (lastMinute != null ? StreamLine(lastMinute) : "collecting...") +
+                       "\nSince start: " + StreamLine(total);
+            }
+        }
+
+        public string NetText()
+        {
+            lock (l)
+                return "Last minute: " + (lastMinute != null ? NetLine(lastMinute, PeerAnswersProbes) : "collecting...") +
+                       "\nSince start: " + NetLine(total, PeerAnswersProbes);
+        }
+
+        public string StateText()
+        {
+            lock (l)
+                return "stalls=" + total.Stalls + " dropouts=" + total.Dropouts + " trims=" + total.Trims +
+                       " reconnects=" + total.Disconnects + " probes-lost=" + total.ProbesLost + "/" + total.ProbesSent +
+                       " buffer-ms=" + (int)Volatile.Read(ref DepthMs) + " last-problem=[" + (LastProblem ?? "none") + "]";
+        }
+
+        public const string CsvHeader = "time,mode,frames,stalls,worst_gap_ms,dropouts,dropout_ms,trims,trimmed_ms,avg_buffer_ms,max_buffer_ms," +
+                                        "reconnects,bad_frames,probes_sent,probes_lost,rtt_avg_ms,rtt_max_ms,ctl_avg_ms,ctl_unanswered,tcp_resent_whole_pc";
+
+        public static string CsvRow(Window w, string mode, long tcpResent)
+        {
+            Func<double, string> f = v => v.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+            return string.Join(",", new[]
+            {
+                DateTime.Now.ToString("s"), mode, w.Frames.ToString(), w.Stalls.ToString(), f(w.MaxGapMs), w.Dropouts.ToString(), f(w.DropoutMs),
+                w.Trims.ToString(), f(w.TrimmedMs), w.DepthN > 0 ? f(w.DepthSum / w.DepthN) : "", w.DepthN > 0 ? f(w.DepthMax) : "",
+                w.Disconnects.ToString(), w.DecryptFails.ToString(), w.ProbesSent.ToString(), w.ProbesLost.ToString(),
+                w.ProbesOk > 0 ? f(w.RttSum / w.ProbesOk) : "", w.ProbesOk > 0 ? f(w.RttMax) : "",
+                w.CtlAsks > w.CtlMisses ? f(w.CtlSum / (w.CtlAsks - w.CtlMisses)) : "", w.CtlMisses.ToString(),
+                tcpResent >= 0 ? tcpResent.ToString() : "",
+            });
         }
     }
 
@@ -454,6 +715,11 @@ namespace AudioSwitch
     // on UDP discoveryPort to every local IPv4 subnet, signed with a key derived from the pairing code.
     // The peer is wherever a valid, fresh beacon from another install came from; other pairs on the same
     // LAN use other codes and are ignored.
+    //
+    // The same socket carries health probes once a second, sent to the peer's discovery port:
+    //   AP1|instance-id|seq|mac   probe; the peer answers with
+    //   AR1|instance-id|seq|mac   echoing the prober's id and seq. Unanswered after 2 s = lost.
+    // Peers older than 1.3 ignore them, which Health reports instead of counting as loss.
     class Discovery
     {
         public volatile string PeerAddress;
@@ -470,8 +736,14 @@ namespace AudioSwitch
         volatile bool stop;
         string lastOtherInstance;
 
-        public Discovery(SwitchCrypto crypto, string instanceId, int port, int senderPort, int controlPort, Action<string> log)
+        readonly Health health;
+        readonly Dictionary<long, long> probesOut = new Dictionary<long, long>();   // seq -> Stopwatch ticks
+        readonly Stopwatch probeClock = Stopwatch.StartNew();
+        long probeSeq;
+
+        public Discovery(SwitchCrypto crypto, string instanceId, int port, int senderPort, int controlPort, Action<string> log, Health health)
         {
+            this.health = health;
             this.crypto = crypto;
             this.instanceId = instanceId;
             this.port = port;
@@ -490,7 +762,7 @@ namespace AudioSwitch
             listener.ExclusiveAddressUse = false;
             listener.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             listener.Client.Bind(new IPEndPoint(IPAddress.Any, port));
-            foreach (ThreadStart body in new ThreadStart[] { Listen, Announce })
+            foreach (ThreadStart body in new ThreadStart[] { Listen, Announce, Probe })
             {
                 var t = new Thread(body);
                 t.IsBackground = true;
@@ -532,6 +804,37 @@ namespace AudioSwitch
             }
         }
 
+        void Probe()
+        {
+            while (!stop)
+            {
+                Thread.Sleep(1000);
+                long now = probeClock.ElapsedTicks;
+                // Anything still unanswered after 2 s is lost.
+                var lost = new List<long>();
+                lock (probesOut)
+                {
+                    foreach (var kv in probesOut)
+                        if (now - kv.Value > Stopwatch.Frequency * 2) lost.Add(kv.Key);
+                    foreach (var k in lost) probesOut.Remove(k);
+                }
+                foreach (var k in lost) health.ProbeLost();
+
+                string peer = PeerAddress;
+                if (peer == null || !Fresh) continue;
+                long seq = ++probeSeq;
+                string body = "AP1|" + instanceId + "|" + seq;
+                byte[] pkt = Encoding.ASCII.GetBytes(body + "|" + crypto.BeaconMac(body));
+                lock (probesOut) probesOut[seq] = probeClock.ElapsedTicks;
+                try
+                {
+                    listener.Send(pkt, pkt.Length, new IPEndPoint(IPAddress.Parse(peer), port));
+                    health.ProbeSent();
+                }
+                catch { lock (probesOut) probesOut.Remove(seq); }
+            }
+        }
+
         // (local address, subnet broadcast address) for every IPv4 subnet that's up, skipping loopback,
         // link-local and the 100.64.0.0/10 range VPNs such as Tailscale use.
         static IEnumerable<Tuple<IPAddress, IPAddress>> BroadcastTargets()
@@ -564,13 +867,35 @@ namespace AudioSwitch
                 byte[] d;
                 try { d = listener.Receive(ref from); }
                 catch { if (stop) return; Thread.Sleep(200); continue; }
-                try { Handle(Encoding.ASCII.GetString(d), from.Address); } catch { }
+                try { Handle(Encoding.ASCII.GetString(d), from.Address, from); } catch { }
             }
         }
 
-        void Handle(string s, IPAddress from)
+        void Handle(string s, IPAddress from, IPEndPoint fromEp)
         {
             var p = s.Split('|');
+            if (p.Length == 4 && (p[0] == "AP1" || p[0] == "AR1"))
+            {
+                if (!crypto.CheckBeacon(string.Join("|", p, 0, 3), p[3])) return;
+                if (p[0] == "AP1")
+                {
+                    if (p[1] == instanceId) return;
+                    string body = "AR1|" + p[1] + "|" + p[2];
+                    byte[] r = Encoding.ASCII.GetBytes(body + "|" + crypto.BeaconMac(body));
+                    try { listener.Send(r, r.Length, fromEp); } catch { }
+                    return;
+                }
+                long seq, sent;
+                if (p[1] != instanceId || !long.TryParse(p[2], out seq)) return;
+                lock (probesOut)
+                {
+                    if (!probesOut.TryGetValue(seq, out sent)) return;
+                    probesOut.Remove(seq);
+                }
+                health.ProbeRunOk();
+                health.ProbeReply((probeClock.ElapsedTicks - sent) * 1000.0 / Stopwatch.Frequency);
+                return;
+            }
             if (p.Length != 7 || p[0] != "AS1") return;
             if (!crypto.CheckBeacon(string.Join("|", p, 0, 6), p[6])) return;
             if (p[1] == instanceId) return;
@@ -647,6 +972,7 @@ namespace AudioSwitch
         string dir = AppDomain.CurrentDomain.BaseDirectory;
 
         Receiver receiver;
+        Health health;
         string configError = "";
         // This machine's ports (from local\network.json, all optional).
         int senderPort = 8080, controlPort = 8091, discoveryPort = 8092;
@@ -834,7 +1160,7 @@ namespace AudioSwitch
 
         void StartDiscovery()
         {
-            discovery = new Discovery(crypto, InstanceId(), discoveryPort, senderPort, controlPort, Log);
+            discovery = new Discovery(crypto, InstanceId(), discoveryPort, senderPort, controlPort, Log, health);
             discovery.Changed += delegate
             {
                 SavePeerCache(discovery.PeerAddress, discovery.PeerSenderPort, discovery.PeerControlPort);
@@ -895,6 +1221,9 @@ namespace AudioSwitch
             var peer = row("Other machine");
             var stream = row("Its audio");
             var control = row("Switching link");
+            var streamHealth = row("Stream health");
+            var netHealth = row("Network");
+            var lastProblem = row("Last problem");
             var hotkey = row("Hotkey");
             var code = row("Pairing code");
 
@@ -904,12 +1233,14 @@ namespace AudioSwitch
             var copy = new Button { Text = "Copy pairing code", AutoSize = true };
             var enter = new Button { Text = "Enter pairing code...", AutoSize = true };
             var setKey = new Button { Text = "Set hotkey...", AutoSize = true };
+            var logs = new Button { Text = "Open logs", AutoSize = true };
+            logs.Click += delegate { try { Process.Start("explorer.exe", "\"" + dir.TrimEnd('\\') + "\""); } catch { } };
             setKey.Click += delegate { SetHotkeyDialog(); };
             send.Click += delegate { ToggleSend(); };
             pull.Click += delegate { Pull(); };
             copy.Click += delegate { if (crypto != null) { try { Clipboard.SetText(SwitchCrypto.Grouped(crypto.Code)); copy.Text = "Copied"; } catch { } } };
             enter.Click += delegate { EnterPairingCode(); };
-            buttons.Controls.AddRange(new Control[] { send, pull, copy, enter, setKey });
+            buttons.Controls.AddRange(new Control[] { send, pull, copy, enter, setKey, logs });
             layout.Controls.Add(buttons);
             layout.SetColumnSpan(buttons, 2);
             f.Controls.Add(layout);
@@ -922,6 +1253,9 @@ namespace AudioSwitch
                 peer.Text = (CurrentPeerHost ?? "not found yet") + " (" + PeerSource + ")";
                 stream.Text = ReceiverStatus;
                 control.Text = peerState;
+                streamHealth.Text = health.StreamText(receiver != null && receiver.Feed);
+                netHealth.Text = health.NetText();
+                lastProblem.Text = health.LastProblem ?? "none";
                 hotkey.Text = hkName + " sends this machine's audio, " + NameOf(HotKeyWindow.PullMod(hkMod), hkVk) + " pulls the other's";
                 code.Text = crypto != null ? SwitchCrypto.Grouped(crypto.Code) : "MISSING: enter the other machine's code";
                 send.Text = sending ? "Play my audio here" : "Send my audio there";
@@ -1052,6 +1386,7 @@ namespace AudioSwitch
             sendIcon = MakeIcon(Color.FromArgb(230, 120, 0), "TX");
             recvIcon = MakeIcon(Color.FromArgb(16, 137, 62), "RX");
 
+            health = new Health(Log);
             RestoreEndpointAfterCrash();
             RestoreRxAfterCrash();
             crypto = SwitchCrypto.Load(dir);
@@ -1134,7 +1469,7 @@ namespace AudioSwitch
                 }
                 LoadPeerCache();
 
-                receiver = new Receiver(() => CurrentPeerHost, () => CurrentPeerSenderPort, () => crypto, () => encryptAudio);
+                receiver = new Receiver(() => CurrentPeerHost, () => CurrentPeerSenderPort, () => crypto, () => encryptAudio, health);
                 receiver.Feed = false;
                 receiver.Start();
                 StartControlServer();
@@ -1367,7 +1702,9 @@ namespace AudioSwitch
                 bool s = sending;
                 ThreadPool.QueueUserWorkItem(delegate
                 {
+                    var sw = Stopwatch.StartNew();
                     string reply = PeerLink.Ask(crypto, CurrentPeerHost, CurrentPeerControlPort, s ? "SENDING 1" : "SENDING 0");
+                    if (crypto != null && CurrentPeerHost != null) health.Control(reply == null ? -1 : sw.Elapsed.TotalMilliseconds);
                     bool lost = reply == null || (s && !reply.Contains("receiver=connected"));
                     peerState = reply == null ? "unreachable" : (lost ? "not receiving" : "ok");
                     if (s && lost && ++peerMisses >= 3)
@@ -1379,8 +1716,35 @@ namespace AudioSwitch
             if (receiver != null && receiver.Feed &&
                 DateTime.UtcNow.Ticks - Interlocked.Read(ref lastPeerMsgTicks) > TimeSpan.FromSeconds(15).Ticks)
                 SetFeed(false, "no word from peer for 15 s");
+            if (++healthTick >= 60) { healthTick = 0; RollHealth(); }
             ApplyRx();
             UpdateUi();
+        }
+
+        int healthTick;
+        long lastTcpResent = -1;
+        string HealthCsv { get { return Path.Combine(dir, "health.csv"); } }
+
+        // Once a minute: close the health window and append it to health.csv (capped at 1 MB, then restarted).
+        void RollHealth()
+        {
+            var w = health.Roll();
+            long resent = -1;
+            try
+            {
+                long now = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetTcpIPv4Statistics().SegmentsResent;
+                if (lastTcpResent >= 0) resent = now - lastTcpResent;
+                lastTcpResent = now;
+            }
+            catch { }
+            try
+            {
+                var f = new FileInfo(HealthCsv);
+                if (f.Exists && f.Length > 1024 * 1024) File.Delete(HealthCsv);
+                if (!File.Exists(HealthCsv)) File.WriteAllText(HealthCsv, Health.CsvHeader + Environment.NewLine);
+                File.AppendAllText(HealthCsv, Health.CsvRow(w, Mode, resent) + Environment.NewLine);
+            }
+            catch { }
         }
 
         // ---- UI and state ----
@@ -1417,6 +1781,7 @@ namespace AudioSwitch
                     " rx-muted=" + rxMuted.Count +
                     " peer=[" + (CurrentPeerHost ?? "none") + ", " + PeerSource + "]" +
                     " encrypt=" + (encryptAudio ? "on" : "off") + " pairing-code=" + (crypto != null ? "set" : "MISSING") +
+                    " health=[" + health.StateText() + "]" +
                     " time=" + DateTime.Now.ToString("s"));
             }
             catch { }

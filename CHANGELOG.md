@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0] - 2026-12-09
+
+- **Connection health monitor.** The status window has three new rows: Stream health, Network and Last problem. They show the last full minute and totals since start. Audio rides TCP, so a lost packet never drops audio outright: TCP resends it and everything behind it waits. AudioSwitch now counts what you actually hear:
+  - **stall:** frames stop, then the held-up audio lands in a burst. A pause that resumes at the normal rate is the source going quiet and isn't counted.
+  - **dropout:** the playback buffer ran dry during a stall, so there was a gap in the sound (with its length).
+  - **trim:** the buffer passed 150 ms and the backlog was thrown away to keep latency down, an audible skip.
+  - **buffer:** current, average and max playback buffer, which is the latency AudioSwitch adds on top of the 50 ms output buffer.
+- **UDP probes.** Once a second each machine sends a signed probe to the other's discovery port (UDP 8092, already allowed by the firewall rules) and times the reply. That's real packet loss and round-trip time on the LAN path. A 1.2 peer doesn't answer and the status window says so instead of reporting loss. The switching heartbeat's round trip and unanswered count are tracked too.
+- **health.csv** next to the exe gets one row a minute (stalls, dropouts, trims, buffer, probe loss and RTT, control RTT, and this PC's TCP retransmits) for spotting patterns over hours. Capped at 1 MB.
+- `events.log` gets a `health:` line for each stall while playing (and any over 500 ms otherwise), each trim, a dropped stream, 3+ lost probes in a row, and a LAN round trip over 50 ms. `state.txt` gains `health=[...]`.
+- **Open logs** button in the status window.
+
 ## [1.2.1] - 2026-12-04
 
 - **Status window.** Left-clicking the tray icon, choosing Status... in its menu, or opening AudioSwitch again (Start menu or the exe) shows a window with the mode, the other machine, the stream and link status, the hotkeys and the pairing code. Its buttons send, pull, copy the code or enter a new one. Opening AudioSwitch while it runs used to do nothing visible.

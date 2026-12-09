@@ -84,6 +84,7 @@ To build the installer itself, you also need [Inno Setup 6](https://jrsoftware.o
 
 - **AudioSwitch state:** `%USERPROFILE%\Tools\AudioSwitch\state.txt`, refreshed every second. You want `peer=[<address>, discovered N s ago]`, `receiver=[connected ..., encrypted]` with `bytes=` growing, and `peer-control=[ok]`. `mode=` shows LOCAL, SENDING or RECEIVING.
 - **AudioSwitch event log:** `%USERPROFILE%\Tools\AudioSwitch\events.log`. It records every hotkey press, control message in and out, feed and mode change, and suppressed notification, with millisecond timestamps. Compare both machines' logs to see who asked what.
+- **Connection health:** the status window's Stream health, Network and Last problem rows, and `health.csv` (one row a minute) next to the exe. Audio goes over TCP, so a lost packet shows up as a **stall** (audio held up, then a burst), a **dropout** (the buffer ran dry: a gap) or a **trim** (the buffer passed 150 ms and was cut: a skip), not as missing frames. UDP probes on port 8092 give the real packet loss and round-trip time. Lots of stalls with lost probes points at the network (Wi-Fi, a busy switch, a VPN). Trims with no stalls and a buffer that creeps up points at clock drift between the two machines' audio devices.
 - **Sender log:** `%APPDATA%\ElTheLedge\AudioOverIP\logs\headless-server.log`. It logs the playback device it captures, each client that connects, and "no active playback device" if there's nothing to capture.
 - **From the other machine:** `Test-NetConnection <ip> -Port 8080` and `-Port 8091` should both succeed.
 
