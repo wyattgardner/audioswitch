@@ -8,6 +8,10 @@ param(
 )
 # Native tools are judged by exit code; Windows PowerShell would turn their stderr into errors under 'Stop'.
 $ErrorActionPreference = 'Continue'
+# Resolve relative paths against the caller's folder now: the build runs inside a temp clone, where a
+# relative path would land in the clone and be deleted with it.
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+if ($LicensesDir) { $LicensesDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LicensesDir) }
 $pin = Get-Content (Join-Path $PSScriptRoot 'UPSTREAM.json') -Raw -ErrorAction Stop | ConvertFrom-Json
 if (-not $Tag) { $Tag = $pin.tag }
 

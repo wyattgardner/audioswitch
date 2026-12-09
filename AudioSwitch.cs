@@ -1850,6 +1850,19 @@ namespace AudioSwitch
             {
                 var f = new FileInfo(HealthCsv);
                 if (f.Exists && f.Length > 1024 * 1024) File.Delete(HealthCsv);
+                // A file written by a version with other columns is set aside, so each file has one header.
+                if (File.Exists(HealthCsv))
+                {
+                    string first;
+                    using (var rd = new StreamReader(HealthCsv)) first = rd.ReadLine();
+                    if (first != Health.CsvHeader)
+                    {
+                        string old = Path.Combine(dir, "health-old-columns.csv");
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(HealthCsv, old);
+                        Log("health: health.csv had other columns (older version), moved it to health-old-columns.csv");
+                    }
+                }
                 if (!File.Exists(HealthCsv)) File.WriteAllText(HealthCsv, Health.CsvHeader + Environment.NewLine);
                 File.AppendAllText(HealthCsv, Health.CsvRow(w, Mode, resent) + Environment.NewLine);
             }

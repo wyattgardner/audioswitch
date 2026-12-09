@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.2] - 2026-12-09
+
+- `health.csv` from an older version (other columns) is moved to `health-old-columns.csv` and a new file is started, so a file never mixes column sets. 1.3.1 kept appending 24-column rows under the 20-column 1.3.0 header.
+- `sender\build-sender.ps1 -OutDir` with a relative path put the exe inside its temp clone, which was then deleted. Relative `-OutDir` and `-LicensesDir` are now resolved against the current folder first.
+- No sender code change: a 1.3.1 sender is current.
+
 ## [1.3.1] - 2026-12-09
 
 - **Sender capture fix.** The headless sender asked Windows for a 10 ms loopback capture buffer, so any time its capture loop ran a few ms late, Windows overwrote audio before it was read. That audio was lost outright, with no burst for the receiver to notice. The buffer is now 200 ms. In loopback mode that adds no latency, because packets are still read the moment they're ready.
