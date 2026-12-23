@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [1.3.4] - 2026-12-22
 
-- **Audio keeps its priority on a busy PC.** The scheduled tasks used Task Scheduler's default priority (7), which runs both programs with below-normal CPU, low disk and low memory priority, so heavy apps could stall them long enough to drop frames. The installer now registers both tasks at priority 3 (above normal). An existing install picks this up when it's reinstalled.
+- **Audio keeps its priority on a busy PC.** The scheduled tasks used Task Scheduler's default priority (7), which runs both programs with below-normal CPU, low disk and low memory priority, so heavy apps could stall them long enough to drop frames. The installer now registers both tasks at priority 3 (above normal). No program code changed. An existing install picks this up when it's reinstalled.
 
 ## [1.3.3] - 2026-12-09
 
