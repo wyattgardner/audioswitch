@@ -67,9 +67,12 @@ function Register-LogonTask($name, $exe, $arguments) {
     # Task Scheduler's restart-on-failure only covers a failed launch, not a crash or a non-zero exit.
     # A once-a-minute repeat with IgnoreNew restarts the program within a minute and is a no-op while it runs.
     $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    # Priority 3 is above normal. The default (7) is for background work: below-normal CPU, low disk and low
+    # memory priority, so a busy PC can stall the audio programs long enough to drop frames.
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 `
         -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+        -Priority 3
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $name -Action $action -Trigger @($logon, $watchdog) -Settings $settings -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName $name

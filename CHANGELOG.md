@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **Audio keeps its priority on a busy PC.** The scheduled tasks used Task Scheduler's default priority (7), which runs both programs with below-normal CPU, low disk and low memory priority, so heavy apps could stall them long enough to drop frames. The installer now registers both tasks at priority 3 (above normal). An existing install picks this up when it's reinstalled.
+
 ## [1.3.3] - 2026-12-09
 
 Changing the default playback device no longer breaks the stream. Update both the sender and AudioSwitch on both machines.
